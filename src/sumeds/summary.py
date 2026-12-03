@@ -76,11 +76,11 @@ def _code_occurrences(
     return _aggregate(events, keys, expressions)
 
 
-def _partition_by_subject(
-    frame: pl.LazyFrame, path: Path, partitions: int
+def _partition_by_hash(
+    frame: pl.LazyFrame, path: Path, partitions: int, column: str = "subject_id"
 ) -> dict[str, Path]:
     # ponytail: fixed-count disk partitions trade I/O for bounded group state.
-    key = (pl.col("subject_id").hash(seed=0) % partitions).alias("_partition")
+    key = (pl.col(column).hash(seed=0) % partitions).alias("_partition")
     # PartitionBy replaced PartitionByKey in Polars 1.37.
     partition = (
         pl.PartitionBy(path, key=key, include_key=False)
@@ -96,7 +96,7 @@ def _partition_by_subject(
     )
     return {
         child.name: child
-        for child in path.iterdir()
+        for child in (path.iterdir() if path.is_dir() else ())
         if child.is_dir() and any(child.glob("*.parquet"))
     }
 
@@ -253,11 +253,11 @@ def summarize(
     stats: dict = {}
 
     try:
-        event_parts = _partition_by_subject(
+        event_parts = _partition_by_hash(
             events, work_path / "events", config.partitions
         )
         split_parts = (
-            _partition_by_subject(splits, work_path / "splits", config.partitions)
+            _partition_by_hash(splits, work_path / "splits", config.partitions)
             if splits is not None
             else None
         )
@@ -305,6 +305,7 @@ def summarize(
                     safe.select(count_keys),
                     count_keys,
                     work_path / "exact",
+                    config.partitions,
                     median="median" in numeric_stats,
                     percentile=(
                         config.numeric_percentile
@@ -504,17 +505,18 @@ def _sink_exact_statistics(
     keys: pl.LazyFrame,
     count_keys: Sequence[str],
     output: Path,
+    partitions: int,
     *,
     median: bool,
     percentile: float | None,
 ) -> pl.LazyFrame:
     """Median and percentiles, with the subjects in each percentile's tail.
 
-    These are not additive across subject partitions, so this pass holds every
-    value of each released code in memory; both are opt-in via numeric_stats.
+    These are not additive across subject partitions, so the released values are
+    first repartitioned by code: each code lies in exactly one code partition, so
+    partition results are exact and only one partition's values are in memory.
     """
 
-    output.mkdir(parents=True, exist_ok=True)
     keys_list = list(count_keys)
     values = (
         pl.concat(
@@ -525,7 +527,9 @@ def _sink_exact_statistics(
         )
         .join(keys, on=keys_list, how="semi", nulls_equal=True)
         .filter(pl.col("numeric_value").is_finite())
+        .select(*keys_list, "subject_id", "numeric_value")
     )
+    code_parts = _partition_by_hash(values, output / "values", partitions, "code")
     value = pl.col("numeric_value")
     aggregates = []
     if median:
@@ -537,31 +541,33 @@ def _sink_exact_statistics(
                 value.quantile(1 - percentile, "linear").alias("_numeric_p_upper"),
             ]
         )
-    values.group_by(keys_list).agg(aggregates).sink_parquet(
-        output / "quantiles.parquet", maintain_order=False
-    )
-    exact = pl.scan_parquet(output / "quantiles.parquet")
-    if percentile is None:
-        return exact
-    # A bound is released only if enough subjects lie in the tail it bounds, so it
-    # is never one person's (or a few people's) extreme value.
-    values.join(exact, on=keys_list, how="inner", nulls_equal=True).group_by(
-        keys_list
-    ).agg(
-        pl.col("subject_id")
-        .filter(value <= pl.col("_numeric_p_lower"))
-        .n_unique()
-        .alias("_numeric_lower_tail"),
-        pl.col("subject_id")
-        .filter(value >= pl.col("_numeric_p_upper"))
-        .n_unique()
-        .alias("_numeric_upper_tail"),
-    ).sink_parquet(output / "tails.parquet", maintain_order=False)
-    return exact.join(
-        pl.scan_parquet(output / "tails.parquet"),
-        on=keys_list,
-        how="left",
-        nulls_equal=True,
+
+    def exact(part: pl.LazyFrame) -> pl.LazyFrame:
+        quantiles = part.group_by(keys_list).agg(aggregates)
+        if percentile is None:
+            return quantiles
+        # A bound is released only if enough subjects lie in the tail it bounds,
+        # so it is never one person's (or a few people's) extreme value.
+        tails = (
+            part.join(quantiles, on=keys_list, how="inner", nulls_equal=True)
+            .group_by(keys_list)
+            .agg(
+                pl.col("subject_id")
+                .filter(value <= pl.col("_numeric_p_lower"))
+                .n_unique()
+                .alias("_numeric_lower_tail"),
+                pl.col("subject_id")
+                .filter(value >= pl.col("_numeric_p_upper"))
+                .n_unique()
+                .alias("_numeric_upper_tail"),
+            )
+        )
+        return quantiles.join(tails, on=keys_list, how="left", nulls_equal=True)
+
+    if not code_parts:  # no finite value in any released code
+        return exact(values.clear())
+    return _sink_partials(
+        code_parts, output / "partials", lambda path: exact(_scan_partition(path))
     )
 
 
