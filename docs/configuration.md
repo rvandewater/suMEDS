@@ -108,9 +108,10 @@ canonical order regardless of the order given.
 - With `per_split`, statistics are per split. With `split_columns`, they
   describe the total only.
 - Count, min, max, mean, and std are merged exactly from the existing subject
-  partitions. `median` and `percentiles` need extra passes that hold every
-  value of each released code in memory, so omit them for very large datasets
-  if memory is tight.
+  partitions. `median` and `percentiles` are exact: their values are
+  repartitioned by code into `partitions` temporary partitions, and only one
+  partition's values are in memory at a time, so the largest single code's
+  values must fit.
 
 ### `numeric_ci_level`
 
