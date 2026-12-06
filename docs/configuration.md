@@ -68,6 +68,12 @@ still exhausts memory; decrease it to use fewer temporary files. The projected
 temporary data can approach the size of the source event columns and is removed
 on completion or ordinary errors.
 
+Peak memory is set mostly by the number of Polars threads, each of which
+decodes a source row group at a time, not by `partitions`. On a machine with
+little memory, set `POLARS_MAX_THREADS`: with 2 threads, full eICU (1 billion
+numeric values) and HiRID summarize with medians and percentiles in under
+2 GB; with 8 threads, partitioning HiRID alone peaks at 7 GB.
+
 ### `numeric_stats`
 
 Default: `false` (no numeric columns).
