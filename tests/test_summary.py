@@ -742,3 +742,125 @@ def test_code_metadata_modifier_of_another_type(
         ("N", "x", None),
         ("W", "kg", "W name"),
     ]
+
+
+@pytest.mark.parametrize("per_split", [False, True])
+def test_exact_statistics_match_one_in_memory_pass(
+    meds_dataset: Path, tmp_path: Path, per_split: bool
+) -> None:
+    """Code-partitioned quantiles equal those of one pass over every value."""
+
+    import random
+
+    rng = random.Random(0)
+    subjects = range(100, 160)
+    rows = [
+        {
+            "subject_id": subject,
+            "time": datetime(2020, 1, 1),
+            "code": f"LAB{code}",
+            "modifier": None if code % 3 else "m",
+            "numeric_value": rng.choice(
+                [rng.gauss(code, 5), round(rng.gauss(0, 2)), float("nan")]
+            ),
+        }
+        for code in range(25)
+        for subject in subjects
+        for _ in range(rng.randrange(4))
+    ]
+    # One code whose values span many buckets, with ties, negatives and both zeros.
+    rows += [
+        {
+            "subject_id": subject,
+            "time": datetime(2020, 1, 1),
+            "code": "WIDE",
+            "modifier": None,
+            "numeric_value": rng.choice(
+                [
+                    rng.lognormvariate(0, 6) * rng.choice([-1, 1]),
+                    float(rng.randrange(-3, 4)),
+                    -0.0,
+                    rng.uniform(1, 1.01),
+                ]
+            ),
+        }
+        for subject in subjects
+        for _ in range(rng.randrange(20, 80))
+    ]
+    pq.write_table(
+        pa.Table.from_pylist(
+            rows,
+            schema=pa.schema(
+                [
+                    pa.field("subject_id", pa.int64(), nullable=False),
+                    pa.field("time", pa.timestamp("us")),
+                    pa.field("code", pa.string(), nullable=False),
+                    pa.field("modifier", pa.string()),
+                    pa.field("numeric_value", pa.float32()),
+                ]
+            ),
+        ),
+        meds_dataset / "data" / "2.parquet",
+    )
+    splits = meds_dataset / "metadata" / "subject_splits.parquet"
+    pl.concat(
+        [
+            pl.read_parquet(splits),
+            pl.DataFrame(
+                {
+                    "subject_id": list(subjects),
+                    "split": ["train", "tuning", "held_out"] * 20,
+                }
+            ),
+        ]
+    ).write_parquet(splits)
+
+    def run(partitions: int) -> pl.DataFrame:
+        config = SummaryConfig(
+            min_subjects=5,
+            numeric_stats=["median", "percentiles"],
+            numeric_percentile=0.25,
+            per_split=per_split,
+            partitions=partitions,
+        )
+        output = summarize(meds_dataset, tmp_path / f"{partitions}.parquet", config)
+        return pl.read_parquet(output).sort(pl.all())
+
+    one, many = run(1), run(16)
+    assert one.equals(many)
+    keys = ["split", "code", "modifier"] if per_split else ["code", "modifier"]
+    value = pl.col("numeric_value")
+    reference = (
+        pl.DataFrame(rows, schema_overrides={"numeric_value": pl.Float32})
+        .join(pl.read_parquet(splits), on="subject_id")
+        .with_columns(value.cast(pl.Float64))  # as summarize reads it
+        .filter(value.is_finite())
+        .group_by(keys)
+        .agg(
+            value.median().alias("median"),
+            value.quantile(0.25, "linear").alias("lower"),
+            value.quantile(0.75, "linear").alias("upper"),
+        )
+    )
+    released = many.filter(pl.col("numeric_median").is_not_null()).join(
+        reference, on=keys, nulls_equal=True
+    )
+    assert released.height > 20
+    assert released["numeric_median"].to_list() == released["median"].to_list()
+    for side in ("lower", "upper"):
+        kept = released.filter(pl.col(f"numeric_p_{side}").is_not_null())
+        assert kept.height > 20
+        assert kept[f"numeric_p_{side}"].to_list() == kept[side].to_list()
+
+
+def test_value_buckets_preserve_order() -> None:
+    from sumeds.summary import _value_buckets
+
+    values = pl.Series(
+        [-3e38, -1.0, -1e-40, -0.0, 0.0, 1e-45, 1e-40, 1.0, 1.0000001, 2.0, 3e38],
+        dtype=pl.Float32,
+    ).cast(pl.Float64)
+    buckets = _value_buckets(values).to_list()
+    assert buckets == sorted(buckets)
+    assert buckets[7] == buckets[8]  # neighbouring values share a bucket
+    assert len(set(buckets)) > 8

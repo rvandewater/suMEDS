@@ -68,6 +68,12 @@ still exhausts memory; decrease it to use fewer temporary files. The projected
 temporary data can approach the size of the source event columns and is removed
 on completion or ordinary errors.
 
+Peak memory is set mostly by the number of Polars threads, each of which
+decodes a source row group at a time, not by `partitions`. On a machine with
+little memory, set `POLARS_MAX_THREADS`: with 2 threads, full eICU (1 billion
+numeric values) and HiRID summarize with medians and percentiles in under
+2 GB; with 8 threads, partitioning HiRID alone peaks at 7 GB.
+
 ### `numeric_stats`
 
 Default: `false` (no numeric columns).
@@ -108,9 +114,11 @@ canonical order regardless of the order given.
 - With `per_split`, statistics are per split. With `split_columns`, they
   describe the total only.
 - Count, min, max, mean, and std are merged exactly from the existing subject
-  partitions. `median` and `percentiles` need extra passes that hold every
-  value of each released code in memory, so omit them for very large datasets
-  if memory is tight.
+  partitions. `median` and `percentiles` are exact (Polars' `linear`
+  quantiles): each subject partition counts its occurrences of every distinct
+  value, and the order statistics are then selected from those counts in two
+  steps, first the range of nearby values holding each one, then the value.
+  Memory is bounded by these counts, not by the values of the largest code.
 
 ### `numeric_ci_level`
 
