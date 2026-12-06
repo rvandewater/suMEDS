@@ -768,6 +768,25 @@ def test_exact_statistics_match_one_in_memory_pass(
         for subject in subjects
         for _ in range(rng.randrange(4))
     ]
+    # One code whose values span many buckets, with ties, negatives and both zeros.
+    rows += [
+        {
+            "subject_id": subject,
+            "time": datetime(2020, 1, 1),
+            "code": "WIDE",
+            "modifier": None,
+            "numeric_value": rng.choice(
+                [
+                    rng.lognormvariate(0, 6) * rng.choice([-1, 1]),
+                    float(rng.randrange(-3, 4)),
+                    -0.0,
+                    rng.uniform(1, 1.01),
+                ]
+            ),
+        }
+        for subject in subjects
+        for _ in range(rng.randrange(20, 80))
+    ]
     pq.write_table(
         pa.Table.from_pylist(
             rows,
@@ -832,3 +851,16 @@ def test_exact_statistics_match_one_in_memory_pass(
         kept = released.filter(pl.col(f"numeric_p_{side}").is_not_null())
         assert kept.height > 20
         assert kept[f"numeric_p_{side}"].to_list() == kept[side].to_list()
+
+
+def test_value_buckets_preserve_order() -> None:
+    from sumeds.summary import _value_buckets
+
+    values = pl.Series(
+        [-3e38, -1.0, -1e-40, -0.0, 0.0, 1e-45, 1e-40, 1.0, 1.0000001, 2.0, 3e38],
+        dtype=pl.Float32,
+    ).cast(pl.Float64)
+    buckets = _value_buckets(values).to_list()
+    assert buckets == sorted(buckets)
+    assert buckets[7] == buckets[8]  # neighbouring values share a bucket
+    assert len(set(buckets)) > 8

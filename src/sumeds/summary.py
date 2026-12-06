@@ -11,6 +11,7 @@ from typing import Callable, Sequence
 from uuid import uuid4
 
 import polars as pl
+import pyarrow as pa
 
 from .config import EXTREMA_STATS, SummaryConfig
 from .enrich import _coverage, _enrich, _print_enrichment_report
@@ -305,7 +306,6 @@ def summarize(
                     safe.select(count_keys),
                     count_keys,
                     work_path / "exact",
-                    config.partitions,
                     median="median" in numeric_stats,
                     percentile=(
                         config.numeric_percentile
@@ -499,76 +499,221 @@ def _warn_extrema(stats: Sequence[str]) -> None:
         )
 
 
+def _value_buckets(values: pl.Series) -> pl.Series:
+    """Order-preserving buckets of float64 values (sign, exponent, 7 mantissa bits).
+
+    A bucket holds at most 2**16 distinct float32 values, the MEDS value type.
+    """
+    bits = pl.Series(values.cast(pl.Float64).to_arrow().view(pa.int64()))
+    sortable = pl.when(pl.col("b") < 0).then(
+        pl.col("b").xor(pl.lit(0x7FFF_FFFF_FFFF_FFFF, dtype=pl.Int64))
+    )
+    return (
+        pl.DataFrame({"b": bits})
+        .select((sortable.otherwise(pl.col("b")) // (1 << 45)).alias("_bucket"))
+        .to_series()
+    )
+
+
+def _select_ranks(
+    counts: pl.LazyFrame, group: list[str], order: str, targets: pl.DataFrame
+) -> pl.DataFrame:
+    """The ``order`` value at each target's 0-based ``_rank`` within its group.
+
+    ``counts`` holds (group, order, _n). Sorted by (group, order), a running
+    count ranks every item, so each answer is the first row whose running count
+    passes the group's start plus the rank: an as-of join over all groups at
+    once. ``_before`` counts the group's items ranked below that row.
+    """
+    ranked = (
+        counts.group_by(*group, order)
+        .agg(pl.col("_n").sum())
+        .collect(engine="streaming")
+        .sort(*group, order)
+        .with_columns(pl.col("_n").cum_sum().alias("_cum"))
+    )
+    starts = ranked.group_by(group).agg(
+        (pl.col("_cum") - pl.col("_n")).min().alias("_start")
+    )
+    return (
+        targets.with_row_index("_i")
+        .join(starts, on=group)
+        .with_columns((pl.col("_start") + pl.col("_rank") + 1).alias("_r"))
+        .sort("_r")
+        .join_asof(
+            ranked.select(order, "_cum", "_n"),
+            left_on="_r",
+            right_on="_cum",
+            strategy="forward",
+        )
+        .sort("_i")
+        .select(
+            order, (pl.col("_cum") - pl.col("_n") - pl.col("_start")).alias("_before")
+        )
+    )
+
+
 def _sink_exact_statistics(
     event_parts: dict[str, Path],
     split_parts: dict[str, Path] | None,
     keys: pl.LazyFrame,
     count_keys: Sequence[str],
     output: Path,
-    partitions: int,
     *,
     median: bool,
     percentile: float | None,
 ) -> pl.LazyFrame:
     """Median and percentiles, with the subjects in each percentile's tail.
 
-    These are not additive across subject partitions, so the released values are
-    first repartitioned by code: each code lies in exactly one code partition, so
-    partition results are exact and only one partition's values are in memory.
+    Map: each subject partition counts its occurrences of every (cell, value).
+    Reduce: rank selection over those counts finds the bucket holding each
+    order statistic, then the value within only those buckets, so memory is
+    bounded by buckets, not by the values of the largest code. A second map
+    counts the subjects in each tail; subjects lie in one partition, so these
+    counts add. Quantiles are Polars' "linear" ones, exactly.
     """
 
     keys_list = list(count_keys)
-    values = (
-        pl.concat(
-            [
-                _partition_events(path, split_parts, validate_splits=False)
-                for _, path in sorted(event_parts.items())
-            ]
-        )
-        .join(keys, on=keys_list, how="semi", nulls_equal=True)
-        .filter(pl.col("numeric_value").is_finite())
-        .select(*keys_list, "subject_id", "numeric_value")
-    )
-    code_parts = _partition_by_hash(values, output / "values", partitions, "code")
+    output.mkdir(parents=True)
+    keys.sink_parquet(output / "keys.parquet")
+    keys = pl.scan_parquet(output / "keys.parquet")
     value = pl.col("numeric_value")
-    aggregates = []
-    if median:
-        aggregates.append(value.median().alias("numeric_median"))
-    if percentile is not None:
-        aggregates.extend(
-            [
-                value.quantile(percentile, "linear").alias("_numeric_p_lower"),
-                value.quantile(1 - percentile, "linear").alias("_numeric_p_upper"),
-            ]
+
+    def values(path: Path) -> pl.LazyFrame:
+        return (
+            _partition_events(path, split_parts, validate_splits=False)
+            .join(keys, on=keys_list, how="semi", nulls_equal=True)
+            .filter(value.is_finite())
+            .select(*keys_list, "subject_id", value.cast(pl.Float64))
         )
 
-    def exact(part: pl.LazyFrame) -> pl.LazyFrame:
-        quantiles = part.group_by(keys_list).agg(aggregates)
-        if percentile is None:
-            return quantiles
-        # A bound is released only if enough subjects lie in the tail it bounds,
-        # so it is never one person's (or a few people's) extreme value.
-        tails = (
-            part.join(quantiles, on=keys_list, how="inner", nulls_equal=True)
-            .group_by(keys_list)
-            .agg(
-                pl.col("subject_id")
-                .filter(value <= pl.col("_numeric_p_lower"))
-                .n_unique()
-                .alias("_numeric_lower_tail"),
-                pl.col("subject_id")
-                .filter(value >= pl.col("_numeric_p_upper"))
-                .n_unique()
-                .alias("_numeric_upper_tail"),
+    counts = _sink_partials(
+        event_parts,
+        output / "counts",
+        lambda path: (
+            values(path)
+            .group_by(*keys_list, "numeric_value")
+            .agg(pl.len().cast(pl.UInt64).alias("_n"))
+            .with_columns(
+                value.map_batches(_value_buckets, return_dtype=pl.Int64).alias(
+                    "_bucket"
+                )
             )
-        )
-        return quantiles.join(tails, on=keys_list, how="left", nulls_equal=True)
-
-    if not code_parts:  # no finite value in any released code
-        return exact(values.clear())
-    return _sink_partials(
-        code_parts, output / "partials", lambda path: exact(_scan_partition(path))
+        ),
     )
+    totals = (
+        counts.group_by(keys_list, maintain_order=False)
+        .agg(pl.col("_n").sum().alias("_total"))
+        .collect(engine="streaming")
+        .with_row_index("_k")
+    )
+    wanted = [("numeric_median", 0.5)] if median else []
+    if percentile is not None:
+        wanted += [
+            ("_numeric_p_lower", percentile),
+            ("_numeric_p_upper", 1 - percentile),
+        ]
+    if totals.is_empty():  # no finite value in any released cell
+        return keys.clear().with_columns(
+            *(pl.lit(None, dtype=pl.Float64).alias(name) for name, _ in wanted),
+            *(
+                pl.lit(None, dtype=pl.UInt64).alias(f"_numeric_{side}_tail")
+                for side in ("lower", "upper")
+                if percentile is not None
+            ),
+        )
+    counts = counts.join(
+        totals.lazy().select(*keys_list, "_k"), on=keys_list, nulls_equal=True
+    ).select("_k", "_bucket", "numeric_value", "_n")
+
+    # Linear quantile q: order statistics floor(h) and floor(h) + 1, h = (N - 1)q.
+    targets = pl.concat(
+        totals.select(
+            "_k",
+            pl.lit(name).alias("_name"),
+            ((pl.col("_total") - 1) * q).alias("_h"),
+            (((pl.col("_total") - 1) * q).floor().cast(pl.UInt64) + step)
+            .clip(upper_bound=pl.col("_total") - 1)
+            .alias("_rank"),
+            pl.lit(step).alias("_step"),
+        )
+        for name, q in wanted
+        for step in (0, 1)
+    )
+    buckets = _select_ranks(counts, ["_k"], "_bucket", targets.select("_k", "_rank"))
+    within = targets.select(
+        "_k", buckets["_bucket"], (pl.col("_rank") - buckets["_before"]).alias("_rank")
+    )
+    needed = counts.join(
+        within.select("_k", "_bucket").unique().lazy(),
+        on=["_k", "_bucket"],
+        how="semi",
+    )
+    picked = targets.with_columns(
+        _select_ranks(needed, ["_k", "_bucket"], "numeric_value", within)[
+            "numeric_value"
+        ]
+    )
+    lower = pl.col("numeric_value")
+    upper = pl.col("numeric_value_upper")
+    proportion = pl.col("_h") - pl.col("_h").floor()
+    quantiles = (
+        picked.filter(pl.col("_step") == 0)
+        .join(
+            picked.filter(pl.col("_step") == 1).select(
+                "_k", "_name", lower.alias("numeric_value_upper")
+            ),
+            on=["_k", "_name"],
+        )
+        # As Polars interpolates, so results match its quantile exactly.
+        .select(
+            "_k",
+            "_name",
+            pl.when(lower == upper)
+            .then(lower)
+            .otherwise(proportion * (upper - lower) + lower)
+            .alias("_q"),
+        )
+        .pivot("_name", index="_k", values="_q")
+    )
+    exact = totals.join(quantiles, on="_k").select(
+        *keys_list, *(name for name, _ in wanted)
+    )
+    if percentile is None:
+        return exact.lazy()
+
+    # A bound is released only if enough subjects lie in the tail it bounds,
+    # so it is never one person's (or a few people's) extreme value.
+    exact.write_parquet(output / "bounds.parquet")
+    bounds = pl.scan_parquet(output / "bounds.parquet")
+
+    def tails(path: Path) -> pl.LazyFrame:
+        joined = values(path).join(bounds, on=keys_list, nulls_equal=True)
+
+        def subjects(beyond: pl.Expr, name: str) -> pl.LazyFrame:
+            return (
+                joined.filter(beyond)
+                .select(*keys_list, "subject_id")
+                .unique()
+                .group_by(keys_list)
+                .agg(pl.len().alias(name))
+            )
+
+        return subjects(
+            value <= pl.col("_numeric_p_lower"), "_numeric_lower_tail"
+        ).join(
+            subjects(value >= pl.col("_numeric_p_upper"), "_numeric_upper_tail"),
+            on=keys_list,
+            how="full",
+            coalesce=True,
+            nulls_equal=True,
+        )
+
+    names = ["_numeric_lower_tail", "_numeric_upper_tail"]
+    summed = _sum_counts(
+        _sink_partials(event_parts, output / "tails", tails), keys_list, names
+    )
+    return bounds.join(summed, on=keys_list, how="left", nulls_equal=True)
 
 
 def _numeric_statistics(
