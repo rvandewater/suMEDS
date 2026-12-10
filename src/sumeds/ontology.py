@@ -14,10 +14,12 @@ from __future__ import annotations
 import csv
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,6 +55,80 @@ _RELEASE_REF = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+$|^[0-9a-f]{40}$")
 SOURCE_ENV = "SUMEDS_ONTOLOGY_SOURCE"
 VALIDATE_MODES = ("pack", "athena", "none")
 MAX_ONTOLOGY_RULES = 200
+
+#: Seconds to wait for one address of a pack host to accept a connection, before the next.
+CONNECT_TIMEOUT = 10
+#: Addresses that did not accept a connection in this process; they are tried last.
+_UNREACHABLE: set[tuple[Any, ...]] = set()
+
+
+def _connect(
+    address: tuple[str, int], timeout: Any = None, source_address: Any = None
+) -> socket.socket:
+    """``socket.create_connection``, but an address that did not answer is tried last.
+
+    A host such as raw.githubusercontent.com has several addresses, and a network may drop
+    the packets to one of them. ``create_connection`` tries them in the resolver's order,
+    waiting the whole timeout on that address whenever it comes first; with hundreds of
+    pack files fetched one connection each, that adds up to an hour that looks like a hang.
+    Here each address gets ``CONNECT_TIMEOUT`` seconds, and one that did not answer is
+    remembered and tried after the others for the rest of the process.
+    """
+
+    host, port = address
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    infos.sort(key=lambda info: info[4][:2] in _UNREACHABLE)
+    read = timeout if isinstance(timeout, (int, float)) else None
+    error: OSError | None = None
+    for family, kind, proto, _, sockaddr in infos:
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(
+                CONNECT_TIMEOUT if read is None else min(read, CONNECT_TIMEOUT)
+            )
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+        except OSError as caught:
+            sock.close()
+            if sockaddr[:2] not in _UNREACHABLE:
+                _UNREACHABLE.add(sockaddr[:2])
+                warnings.warn(
+                    f"{host} at {sockaddr[0]} did not accept a connection ({caught}); "
+                    "trying its other addresses",
+                    stacklevel=2,
+                )
+            error = caught
+            continue
+        sock.settimeout(read)
+        return sock
+    raise error or OSError(f"{host} has no address")
+
+
+class _HTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect
+
+
+class _HTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _connect
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPConnection, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_HTTPSConnection, req)
+
+
+#: The pack downloader: urllib's (so proxies from the environment still apply) with ``_connect``.
+_OPENER = urllib.request.build_opener(_HTTPHandler, _HTTPSHandler)
 
 _ONTOLOGY_KEYS = {"id", "pattern", "vocabulary", "normalize", "validate"}
 _CROSSWALK_KEYS = {
@@ -1064,7 +1140,7 @@ class OntologyPacks:
         url = f"{self.source.rstrip('/')}/{urllib.parse.quote(relative)}"
         request = urllib.request.Request(url, headers={"User-Agent": "suMEDS"})
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
+            with _OPENER.open(request, timeout=60) as response:
                 data = response.read()
         except (urllib.error.URLError, OSError) as error:
             raise OntologyPackError(f"could not download {url}: {error}") from error

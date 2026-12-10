@@ -15,6 +15,7 @@ import pytest
 
 from sumeds import EnrichmentConfig, OntologyPacks, enrich_file, enrich_metadata
 from sumeds.cli import enrich_main
+import sumeds.ontology
 from sumeds.ontology import OntologyPackError, load_rules
 
 ICD10CM = [
@@ -808,7 +809,7 @@ def test_remote_fetches_only_needed_shards_and_caches(
     packs: Path, monkeypatch: pytest.MonkeyPatch, isolated_cache: Path
 ) -> None:
     remote = _FakeRemote(packs)
-    monkeypatch.setattr("sumeds.ontology.urllib.request.urlopen", remote)
+    monkeypatch.setattr(sumeds.ontology._OPENER, "open", remote)
     client = OntologyPacks(REMOTE)
     entries = client.lookup("ICD10CM", ["I50.23", "Z99"])
     assert set(entries) == {"I50.23"}
@@ -893,7 +894,7 @@ def test_default_source_is_a_pinned_release(
     assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", ontology.DEFAULT_REF)
     assert ontology.DATA_REPOSITORY in ontology.DEFAULT_SOURCE
     remote = _FakeRemote(packs)
-    monkeypatch.setattr("sumeds.ontology.urllib.request.urlopen", remote)
+    monkeypatch.setattr(sumeds.ontology._OPENER, "open", remote)
 
     # The default release refuses an index whose digest is not the pinned one.
     with pytest.raises(OntologyPackError, match="sha256 mismatch for .*index.json"):
@@ -920,7 +921,7 @@ def test_online_runs_reuse_cached_manifests_that_match_the_index(
     from sumeds import ontology
 
     remote = _FakeRemote(packs)
-    monkeypatch.setattr("sumeds.ontology.urllib.request.urlopen", remote)
+    monkeypatch.setattr(sumeds.ontology._OPENER, "open", remote)
     monkeypatch.setattr(
         ontology, "DEFAULT_INDEX_SHA256", _sha((packs / "index.json").read_bytes())
     )
@@ -1485,7 +1486,7 @@ def test_prefetch_fills_the_cache_for_offline_runs(
     from sumeds import ontology
 
     remote = _FakeRemote(packs)
-    monkeypatch.setattr("sumeds.ontology.urllib.request.urlopen", remote)
+    monkeypatch.setattr(sumeds.ontology._OPENER, "open", remote)
     monkeypatch.setattr(
         ontology, "DEFAULT_INDEX_SHA256", _sha((packs / "index.json").read_bytes())
     )
@@ -1587,3 +1588,39 @@ def test_prefetch_checks_the_rules_and_its_arguments(
             enrich_main([*argv, *extra])
         assert exc.value.code == 2
         assert message in capsys.readouterr().err
+
+
+def test_an_address_that_did_not_answer_is_tried_last(monkeypatch):
+    """A pack host's address that refuses or drops connections costs one wait, not one per file."""
+
+    import socket
+
+    from sumeds import ontology
+
+    live = socket.create_server(("127.0.0.1", 0))
+    live_port = live.getsockname()[1]
+    dead = socket.create_server(("127.0.0.1", 0))
+    dead_port = dead.getsockname()[1]
+    dead.close()  # nothing listens there now: connecting is refused
+    infos = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", dead_port)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", live_port)),
+    ]
+    tried = []
+    real_socket = socket.socket
+
+    class Recording(real_socket):
+        def connect(self, address):
+            tried.append(address[1])
+            return super().connect(address)
+
+    monkeypatch.setattr(
+        ontology.socket, "getaddrinfo", lambda *args, **kwargs: list(infos)
+    )
+    monkeypatch.setattr(ontology.socket, "socket", Recording)
+    monkeypatch.setattr(ontology, "_UNREACHABLE", set())
+    with live:
+        with pytest.warns(UserWarning, match="did not accept a connection"):
+            ontology._connect(("packs.example", 443), timeout=5).close()
+        ontology._connect(("packs.example", 443), timeout=5).close()
+    assert tried == [dead_port, live_port, live_port]
