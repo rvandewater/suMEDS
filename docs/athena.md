@@ -18,7 +18,7 @@ works](enrichment.md) covers the steps shared by every source.
    before they are included.
 2. Unzip the bundle into a directory. suMEDS reads two of its files, as
    downloaded (tab-delimited): `CONCEPT.csv` and `CONCEPT_ANCESTOR.csv` (or
-   their Parquet form, see [below](#omop-parquet-vocabulary)). It
+   another layout, see [OMOP vocabulary tables](#omop-vocabulary-tables)). It
    does not read `CONCEPT_RELATIONSHIP.csv` or any other file.
 3. CPT4 arrives without names. The bundle's `readme.txt` explains how to fill
    them with `cpt.sh` and a UMLS API key.
@@ -32,38 +32,53 @@ Association.
 
 Set at most one Athena source. It can be combined with a rules file.
 
-### CSV directory
+### Vocabulary directory
 
 ```bash
 uv run suMEDS-enrich metadata/codes.parquet -o codes-enriched.parquet \
   --athena-csv /vocabularies/athena
 uv run suMEDS /data/MEDS -o summary.parquet \
   --athena-csv /vocabularies/athena
-```
-
-In YAML, use `enrichment.csv_dir`. A relative path is resolved against the
-YAML file. Polars scans the two files lazily and reads only the columns it
-needs. Header matching is case-insensitive. Scanning a full download takes a
-few GB of memory: about 5 GB at peak for the 6,481-code example in [How
-enrichment works](enrichment.md#worked-example).
-
-### OMOP Parquet vocabulary
-
-The same option reads the vocabulary tables of an OMOP export stored as
-Parquet, such as an OMOP CDM database export or OMOP_MEDS's pre-MEDS
-directory, so they need not be converted to CSV first:
-
-```bash
+# An OMOP export's vocabulary, as Parquet or CSV, works the same way:
 uv run suMEDS-enrich metadata/codes.parquet -o codes-enriched.parquet \
-  --athena-csv /data/omop_export
+  --vocabulary /data/omop_export
 ```
 
-For each table (`concept`, `concept_ancestor`) suMEDS reads `CONCEPT.csv` if
-present, else `concept.parquet`, else every `concept/*.parquet` shard. Table
-names and column names are matched case-insensitively, identifiers of any
-integer, decimal or string type are cast as for the CSV, and an empty
-`invalid_reason` counts as valid. The tables are scanned lazily, projected to
-the needed columns, and filtered as the CSV is.
+`--vocabulary` is another name for `--athena-csv`; records and retry commands
+keep `--athena-csv`. In YAML, use `enrichment.csv_dir`, and in the
+`sumeds_enrich` stage `athena_csv`. A relative path is resolved against the
+YAML file. Scanning a full download takes a few GB of memory: about 5 GB at
+peak for the 6,481-code example in [How enrichment
+works](enrichment.md#worked-example).
+
+### OMOP vocabulary tables
+
+The directory may be an Athena download or any directory holding OMOP
+vocabulary tables, such as an OMOP CDM export or OMOP_MEDS's pre-MEDS
+directory, so the tables need not be converted first. For each table suMEDS
+reads (`concept`, `concept_ancestor`), it uses the first of these that exists,
+with table and file names matched case-insensitively:
+
+1. a single file: `concept.parquet`, `concept.csv`, `concept.csv.gz`,
+   `concept.tsv`, `concept.tsv.gz`, `concept.txt`, `concept.txt.gz`, in this
+   order;
+2. a folder `concept/` of shards, searched recursively, all Parquet or all CSV
+   (of the suffixes above; a folder mixing the two is an error). Files whose
+   names start with `.` or `_`, such as Spark's `_SUCCESS`, are skipped.
+
+So Parquet comes before CSV, and a file before a folder. When more than one
+candidate exists, suMEDS logs a warning naming the one it reads and the ones it
+ignores; otherwise it logs the one it reads. When none exists, the error lists
+every pattern tried.
+
+A CSV's delimiter is the most frequent of tab, comma, semicolon and pipe in its
+header line. A tab-separated file, as Athena distributes, is read without
+quoting, since Athena's concept names hold stray quotes; other delimiters use
+standard double-quote quoting, as OMOP exports write it. Each file or shard is
+scanned lazily on its own, projected to the columns suMEDS needs, whose names
+are matched case-insensitively, and cast with identifiers of any integer,
+decimal or string type becoming integers. An empty value is null, so an empty
+`invalid_reason` counts as valid.
 
 ### PostgreSQL
 

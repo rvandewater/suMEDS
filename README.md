@@ -75,9 +75,10 @@ CLI flags override YAML. The defaults bucket codes seen in fewer than 20 unique
 subjects and retain exact counts.
 
 Optionally fill missing descriptions, all ancestors, OMOP concept IDs, domains,
-and standard-concept markers from OHDSI Athena. `--athena-csv` takes an Athena
-CSV download or an OMOP export's Parquet vocabulary (`concept.parquet` or
-`concept/*.parquet`, and `concept_ancestor` alike). Child and sibling expansion
+and standard-concept markers from OHDSI Athena. `--athena-csv` (or
+`--vocabulary`) takes an Athena download or an OMOP export's vocabulary tables,
+as Parquet or CSV files or folders of shards ([lookup
+rule](docs/athena.md#omop-vocabulary-tables)). Child and sibling expansion
 are opt-in:
 
 ```bash
