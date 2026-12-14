@@ -332,7 +332,7 @@ def network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Network:
     network = _Network(tmp_path)
     monkeypatch.delenv("SUMEDS_ONTOLOGY_SOURCE", raising=False)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.setattr(sumeds.ontology.urllib.request, "urlopen", network)
+    monkeypatch.setattr(sumeds.ontology._OPENER, "open", network)
     monkeypatch.setattr(
         sumeds.ontology, "DEFAULT_INDEX_SHA256", _sha(network.files["index.json"])
     )
