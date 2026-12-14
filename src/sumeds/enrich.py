@@ -1623,8 +1623,9 @@ def _csv_matches(
     candidates: pl.LazyFrame, directory: Path, config: EnrichmentConfig
 ) -> pl.LazyFrame:
     directory = Path(directory).expanduser().resolve()
-    concepts = _scan_athena_csv(
-        directory / "CONCEPT.csv",
+    concepts = _scan_vocabulary_table(
+        directory,
+        "CONCEPT",
         {
             "concept_id": pl.Int64,
             "concept_name": pl.String,
@@ -1636,11 +1637,12 @@ def _csv_matches(
         },
     ).filter(pl.col("invalid_reason").is_null())
 
-    # If any of the hierarchy options are requested, load the CONCEPT_ANCESTOR.csv
-    # and filter out any ancestor/descendant pairs that are also reversed in the file.
+    # If any of the hierarchy options are requested, load CONCEPT_ANCESTOR and
+    # filter out any ancestor/descendant pairs that are also reversed in the table.
     if config.child_codes or config.sibling_codes or config.parent_codes:
-        hierarchy = _scan_athena_csv(
-            directory / "CONCEPT_ANCESTOR.csv",
+        hierarchy = _scan_vocabulary_table(
+            directory,
+            "CONCEPT_ANCESTOR",
             {
                 "ancestor_concept_id": pl.Int64,
                 "descendant_concept_id": pl.Int64,
@@ -1744,9 +1746,66 @@ def _csv_matches(
     )
 
 
+def _scan_vocabulary_table(
+    directory: Path, table: str, columns: dict[str, pl.DataType]
+) -> pl.LazyFrame:
+    """Scan one vocabulary table of ``directory``, as an Athena CSV or OMOP Parquet.
+
+    The table name is matched case-insensitively: ``TABLE.csv`` (Athena's
+    tab-separated download) is read if present, else ``table.parquet`` or a folder
+    ``table/`` of Parquet shards, as OMOP exports write them.
+    """
+
+    entries = (
+        {entry.name.casefold(): entry for entry in directory.iterdir()}
+        if directory.is_dir()
+        else {}
+    )
+    name = table.casefold()
+    csv_file = entries.get(f"{name}.csv")
+    if csv_file is not None and csv_file.is_file():
+        return _scan_athena_csv(csv_file, columns)
+    parquet = entries.get(f"{name}.parquet")
+    if parquet is not None and parquet.is_file():
+        return _scan_vocabulary_parquet([parquet], columns)
+    folder = entries.get(name)
+    shards = sorted(folder.glob("*.parquet")) if folder and folder.is_dir() else []
+    if shards:
+        return _scan_vocabulary_parquet(shards, columns)
+    raise FileNotFoundError(
+        f"Athena file not found: {directory / f'{table}.csv'} "
+        f"(nor {name}.parquet or {name}/*.parquet)"
+    )
+
+
+def _scan_vocabulary_parquet(
+    paths: list[Path], columns: dict[str, pl.DataType]
+) -> pl.LazyFrame:
+    # Shards are scanned one by one: an export's shards may differ in column case
+    # and type (Int32, Int64, Decimal or string identifiers).
+    frames = []
+    for path in paths:
+        frame = pl.scan_parquet(path)
+        available = {name.casefold(): name for name in frame.collect_schema().names()}
+        missing = set(columns) - set(available)
+        if missing:
+            raise ValueError(f"{path.name} is missing columns: {sorted(missing)}")
+        frames.append(
+            frame.select(
+                _vocabulary_column(available[name], dtype).alias(name)
+                for name, dtype in columns.items()
+            )
+        )
+    return pl.concat(frames, how="vertical")
+
+
+def _vocabulary_column(name: str, dtype: pl.DataType) -> pl.Expr:
+    column = pl.col(name).cast(dtype, strict=False)
+    # An empty string is null, as in the CSV, so that invalid_reason "" is valid.
+    return pl.when(column != "").then(column) if dtype == pl.String else column
+
+
 def _scan_athena_csv(path: Path, columns: dict[str, pl.DataType]) -> pl.LazyFrame:
-    if not path.is_file():
-        raise FileNotFoundError(f"Athena file not found: {path}")
     with path.open(newline="", encoding="utf-8-sig") as file:
         header = next(csv.reader(file, delimiter="\t"), [])
     available = {name.casefold(): name for name in header}

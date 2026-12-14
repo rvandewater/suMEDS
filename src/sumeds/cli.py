@@ -129,7 +129,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument(
-        "--athena-csv", type=Path, help="enrich from an Athena CSV directory"
+        "--athena-csv",
+        type=Path,
+        help="enrich from an Athena CSV or OMOP Parquet vocabulary directory",
     )
     sources.add_argument(
         "--athena-postgres", help="enrich from PostgreSQL using this psql conninfo"
@@ -206,7 +208,11 @@ def build_enrich_parser() -> argparse.ArgumentParser:
         "enrich it in place. A dataset root is always enriched in place",
     )
     sources = parser.add_mutually_exclusive_group()
-    sources.add_argument("--athena-csv", type=Path, help="Athena CSV directory")
+    sources.add_argument(
+        "--athena-csv",
+        type=Path,
+        help="Athena CSV or OMOP Parquet vocabulary directory",
+    )
     sources.add_argument(
         "--athena-postgres", help="PostgreSQL connection string or conninfo"
     )

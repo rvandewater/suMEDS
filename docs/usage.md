@@ -40,7 +40,7 @@ uv run suMEDS MEDS_ROOT -o code-summary.{parquet,csv,json} [OPTIONS]
 | `--numeric-stats [STATS]` | Summarize `numeric_value`; bare flag adds `mean,median,std,ci,percentiles`, or pass a list, `all` (adds `min,max`), or `none`. `min` and `max` warn: each releases one subject's measurement |
 | `--numeric-ci-level P` | Confidence level for `numeric_ci_*` (default `0.95`) |
 | `--numeric-percentile Q` | Quantile for `numeric_p_lower`; `numeric_p_upper` uses `1 − Q` (default `0.05`) |
-| `--athena-csv DIR` | Enrich released codes from local Athena files |
+| `--athena-csv DIR` | Enrich released codes from local Athena CSV files or an OMOP Parquet vocabulary ([details](athena.md#omop-parquet-vocabulary)) |
 | `--athena-postgres CONNINFO` | Enrich released codes through `psql` |
 | `--parent-codes`, `--no-parent-codes` | Enable/disable all-ancestor expansion (enabled by default) |
 | `--child-codes`, `--no-child-codes` | Enable/disable descendant expansion (disabled by default) |

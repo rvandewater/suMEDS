@@ -75,8 +75,10 @@ CLI flags override YAML. The defaults bucket codes seen in fewer than 20 unique
 subjects and retain exact counts.
 
 Optionally fill missing descriptions, all ancestors, OMOP concept IDs, domains,
-and standard-concept markers from OHDSI Athena. Child and sibling expansion are
-opt-in:
+and standard-concept markers from OHDSI Athena. `--athena-csv` takes an Athena
+CSV download or an OMOP export's Parquet vocabulary (`concept.parquet` or
+`concept/*.parquet`, and `concept_ancestor` alike). Child and sibling expansion
+are opt-in:
 
 ```bash
 uv run suMEDS /path/to/MEDS -o summary.parquet \

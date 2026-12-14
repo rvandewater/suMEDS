@@ -350,6 +350,51 @@ def test_csv_root_has_no_parent(athena_csv: Path) -> None:
     assert row["parent_codes"] is None
 
 
+def test_parquet_vocabulary_matches_csv(athena_csv: Path, tmp_path: Path) -> None:
+    """An OMOP export's Parquet vocabulary enriches exactly as the Athena CSV."""
+
+    def read(name: str) -> pl.DataFrame:
+        return pl.read_csv(athena_csv / name, separator="\t", quote_char=None)
+
+    omop = tmp_path / "omop"
+    shards = omop / "concept"
+    shards.mkdir(parents=True)
+    concept = read("CONCEPT.csv").rename(str.upper)
+    # Shards with differing id types, and invalid_reason "" for a valid concept.
+    concept.head(7).with_columns(pl.col("CONCEPT_ID").cast(pl.Int32)).write_parquet(
+        shards / "concept_0.parquet"
+    )
+    concept.slice(7).with_columns(
+        pl.col("CONCEPT_ID").cast(pl.String), pl.col("INVALID_REASON").fill_null("")
+    ).write_parquet(shards / "concept_1.parquet")
+    read("CONCEPT_ANCESTOR.csv").rename(str.upper).write_parquet(
+        omop / "CONCEPT_ANCESTOR.parquet"
+    )
+
+    frame = pl.DataFrame(
+        {
+            "code": [
+                "CMS Place of Service//02//end",
+                "ICD10CM//2024//A01",
+                "SNOMED//PARENT",
+                "TEST//BAD//end",
+            ]
+        }
+    ).lazy()
+
+    def enriched(directory: Path) -> pl.DataFrame:
+        config = EnrichmentConfig(
+            csv_dir=directory, child_codes=True, sibling_codes=True
+        )
+        return enrich_metadata(frame, config).collect().sort("code")
+
+    expected = enriched(athena_csv)
+    assert expected["parent_codes"].list.len().sum() > 0
+    assert expected["child_codes"].list.len().sum() > 0
+    assert expected["sibling_codes"].list.len().sum() > 0
+    assert enriched(omop).equals(expected)
+
+
 def test_postgres_uses_batched_copy(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_run(command: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
         assert command[:2] == ["psql", "postgresql://example/omop"]

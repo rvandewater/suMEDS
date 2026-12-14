@@ -502,7 +502,8 @@ def test_custom_runners_soft_fail_on_broken_rules(
     record = _record(out)
     assert record["athena"] is True and record["rules"] is None
     assert record["error"] == (
-        "FileNotFoundError: Athena file not found: <ATHENA_DIR>/CONCEPT.csv"
+        "FileNotFoundError: Athena file not found: <ATHENA_DIR>/CONCEPT.csv "
+        "(nor concept.parquet or concept/*.parquet)"
     )
     assert record["retry"] == "suMEDS-enrich <MEDS_ROOT> --athena-csv <ATHENA_DIR>"
     assert str(athena) not in (out / "metadata" / "dataset.json").read_text()

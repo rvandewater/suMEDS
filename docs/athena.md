@@ -17,7 +17,8 @@ works](enrichment.md) covers the steps shared by every source.
    license terms of each vocabulary; some need a license from their owner
    before they are included.
 2. Unzip the bundle into a directory. suMEDS reads two of its files, as
-   downloaded (tab-delimited): `CONCEPT.csv` and `CONCEPT_ANCESTOR.csv`. It
+   downloaded (tab-delimited): `CONCEPT.csv` and `CONCEPT_ANCESTOR.csv` (or
+   their Parquet form, see [below](#omop-parquet-vocabulary)). It
    does not read `CONCEPT_RELATIONSHIP.csv` or any other file.
 3. CPT4 arrives without names. The bundle's `readme.txt` explains how to fill
    them with `cpt.sh` and a UMLS API key.
@@ -45,6 +46,24 @@ YAML file. Polars scans the two files lazily and reads only the columns it
 needs. Header matching is case-insensitive. Scanning a full download takes a
 few GB of memory: about 5 GB at peak for the 6,481-code example in [How
 enrichment works](enrichment.md#worked-example).
+
+### OMOP Parquet vocabulary
+
+The same option reads the vocabulary tables of an OMOP export stored as
+Parquet, such as an OMOP CDM database export or OMOP_MEDS's pre-MEDS
+directory, so they need not be converted to CSV first:
+
+```bash
+uv run suMEDS-enrich metadata/codes.parquet -o codes-enriched.parquet \
+  --athena-csv /data/omop_export
+```
+
+For each table (`concept`, `concept_ancestor`) suMEDS reads `CONCEPT.csv` if
+present, else `concept.parquet`, else every `concept/*.parquet` shard. Table
+names and column names are matched case-insensitively, identifiers of any
+integer, decimal or string type are cast as for the CSV, and an empty
+`invalid_reason` counts as valid. The tables are scanned lazily, projected to
+the needed columns, and filtered as the CSV is.
 
 ### PostgreSQL
 
