@@ -7,6 +7,8 @@ import io
 import json
 import os
 import subprocess
+import urllib.parse
+import urllib.request
 import warnings
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -25,6 +27,7 @@ from .ontology import (
     CrosswalkRule,
     OntologyPackError,
     OntologyPacks,
+    SOURCE_ENV,
     PackEntry,
     describe_source,
 )
@@ -120,11 +123,15 @@ def _enrich(
     config: EnrichmentConfig,
     stats: dict[str, Any] | None = None,
     dataset_codes: Collection[str] = (),
+    *,
+    allow_partial: bool = False,
 ) -> pl.LazyFrame:
     """Enrich ``frame``; ``dataset_codes`` adds the dataset's codes it lacks.
 
     A parent that is a code of the dataset (``frame`` or ``dataset_codes``) is an
-    in-dataset parent, see :func:`_dataset_codes`.
+    in-dataset parent, see :func:`_dataset_codes`. With ``allow_partial`` and an Athena
+    source, packs that cannot be read are left out: the codes are enriched from Athena
+    and the rules alone, and ``stats["failed"]`` maps ``"packs"`` to the error.
     """
 
     schema = frame.collect_schema()
@@ -147,7 +154,18 @@ def _enrich(
         enrichment = _athena_enrichment(released, config, stats, dataset)
         parent_rank = _PARENT_REFERENCE_RANK
     else:
-        enrichment, parent_rank = _rule_enrichment(released, config, stats, dataset)
+        try:
+            enrichment, parent_rank = _rule_enrichment(released, config, stats, dataset)
+        except OntologyPackError as error:
+            athena = config.csv_dir is not None or config.postgres is not None
+            if not (allow_partial and athena and config.packs):
+                raise
+            # A local vocabulary may be gone by the time the packs can be reached
+            # (an ETL deletes its intermediates), so it is applied now; the packs
+            # can be added to the result later, see enrich_file.
+            local = replace(config, packs=False, loinc_hierarchy=False)
+            enrichment, parent_rank = _rule_enrichment(released, local, stats, dataset)
+            stats["failed"] = {"packs": error}
     joined = frame.join(enrichment, on="code", how="left", maintain_order="left")
 
     expressions = []
@@ -400,16 +418,36 @@ def enrich_file(
     config: EnrichmentConfig,
     *,
     verbose: bool = False,
+    allow_partial: bool = False,
+    retry: str | None = None,
+    outcome: dict[str, Any] | None = None,
 ) -> Path:
     """Atomically enrich a standalone table, optionally reporting coverage.
 
     ``output_path`` may be ``input_path``: the enriched table is written to a staged
     file first and replaces the input only once it is complete, so a failed
-    enrichment leaves the input as it was.
+    enrichment leaves the input as it was. Enriching in place adds to what is there
+    and never removes it, so it can be repeated: a run that would leave the table as
+    it is does not rewrite it.
 
     When ``output_path`` is a MEDS ``codes.parquet`` with a ``dataset.json`` beside it
     (``metadata/`` of a MEDS dataset), the enrichment is recorded in that file under
-    :data:`DATASET_RECORD_KEY`, replacing an earlier record.
+    :data:`DATASET_RECORD_KEY`, replacing an earlier record, see :func:`_record`.
+    Both files are replaced atomically, ``codes.parquet`` first: if writing the record
+    fails, the table holds the newer enrichment, and running the same command again
+    leaves it as it is and writes the record. Neither file is rewritten when neither
+    the table nor the record's status, sources, rules and options change, so
+    re-running a complete enrichment, or a completion whose packs still cannot be
+    read, leaves both files byte for byte as they were.
+
+    With ``allow_partial`` and an Athena source, ontology packs that cannot be read
+    (no network, an empty ``offline`` cache) do not fail the enrichment: the codes
+    are enriched from Athena and the rules, and the record's ``status`` is
+    ``partial``, its ``sources`` say why the packs failed, and ``retry`` (by default
+    ``suMEDS-enrich <MEDS_ROOT>``) completes it. That command, run once the packs
+    can be read, adds the packs to the enriched table without the Athena source.
+    ``outcome``, if given, is filled with the ``status``, the ``failed`` sources (name
+    to error) and whether ``codes_written`` and ``record_written``.
     """
 
     input_path = Path(input_path).expanduser().resolve()
@@ -420,6 +458,7 @@ def enrich_file(
         f".{output_path.name}.{uuid4().hex}.tmp{output_path.suffix}"
     )
     dataset = _dataset_metadata_beside(output_path)
+    in_place = input_path == output_path
     measure = verbose or dataset is not None
     stats: dict[str, Any] = {}
     with tqdm(
@@ -436,7 +475,7 @@ def enrich_file(
             progress.set_description(
                 "Matching rules" if config.rules is not None else "Querying Athena"
             )
-            enriched = _enrich(source, config, stats)
+            enriched = _enrich(source, config, stats, allow_partial=allow_partial)
             progress.update()
             progress.set_description("Writing output")
             sink_table(enriched, staged, format_)
@@ -448,27 +487,149 @@ def enrich_file(
                     _coverage(source, links=verbose),
                     _coverage(scan_table(staged), links=verbose),
                 )
-            staged.replace(output_path)
+            # Code metadata is small: compared whole, as read back from both files.
+            changed = not in_place or not scan_table(input_path).collect().equals(
+                scan_table(staged).collect()
+            )
+            if changed:
+                staged.replace(output_path)
             progress.update()
         finally:
             staged.unlink(missing_ok=True)
+    failed = {
+        name: short_error(error, redact=_pack_redactions(config))
+        for name, error in stats.get("failed", {}).items()
+    }
+    status = "partial" if failed else "complete"
+    record_written = False
     if dataset is not None:
-        _write_dataset_metadata(
-            dataset,
-            {
-                "enriched": True,
-                **_provenance(config),
-                "enriched_at": _now(),
-                "coverage": {
-                    "codes": coverage[1]["rows"],
-                    "described": [row["description"] for row in coverage],
-                    "with_parent_codes": [row["parent_codes"] for row in coverage],
-                },
-            },
+        earlier = dataset.metadata.get(DATASET_RECORD_KEY)
+        record = _record(
+            config,
+            coverage,
+            failed,
+            earlier if in_place and isinstance(earlier, dict) else None,
+            retry,
+        )
+        status = record["status"]
+        if changed or _record_state(record) != _record_state(earlier):
+            _write_dataset_metadata(dataset, record)
+            record_written = True
+    if outcome is not None:
+        outcome.update(
+            status=status,
+            failed=failed,
+            codes_written=changed,
+            record_written=record_written,
         )
     if verbose:
         _print_enrichment_report(coverage, stats)
     return output_path
+
+
+def _sources(config: EnrichmentConfig) -> list[str]:
+    """The sources an enrichment uses, as its record names them.
+
+    ``athena`` is the Athena download, OMOP vocabulary or PostgreSQL database
+    (a local vocabulary), ``rules`` the rules file and ``packs`` the ontology packs
+    and crosswalk tables the rules read.
+    """
+
+    names = []
+    if config.csv_dir is not None or config.postgres is not None:
+        names.append("athena")
+    if config.rules is not None:
+        names.append("rules")
+        if config.packs:
+            names.append("packs")
+    return names
+
+
+def _record(
+    config: EnrichmentConfig,
+    coverage: tuple[dict[str, int], dict[str, int]],
+    failed: Mapping[str, str],
+    earlier: dict[str, Any] | None,
+    retry: str | None,
+) -> dict[str, Any]:
+    """The :data:`DATASET_RECORD_KEY` record of an enrichment that wrote the table.
+
+    ``sources`` gives each source's ``status``: ``applied``, or ``failed`` with its
+    ``error``. The sources an ``earlier`` record of the same table lists, and this run
+    does not use, keep their status: completing a partial enrichment without its
+    Athena source keeps Athena applied. ``status`` is ``complete`` when every source is
+    applied, else ``partial``, with the ``retry`` command that completes it. A record
+    that completes partial ones keeps them, oldest first, in ``history``.
+    """
+
+    sources: dict[str, dict[str, str]] = {}
+    if earlier is not None and isinstance(earlier.get("sources"), dict):
+        sources.update(
+            (name, entry)
+            for name, entry in earlier["sources"].items()
+            if isinstance(entry, dict)
+        )
+    for name in _sources(config):
+        sources[name] = (
+            {"status": "failed", "error": failed[name]}
+            if name in failed
+            else {"status": "applied"}
+        )
+    complete = all(entry.get("status") == "applied" for entry in sources.values())
+    fields = _provenance(config)
+    fields["athena"] = sources.get("athena", {}).get("status") == "applied"
+    record: dict[str, Any] = {
+        "enriched": True,
+        "status": "complete" if complete else "partial",
+        **fields,
+        "sources": sources,
+        "enriched_at": _now(),
+        "coverage": {
+            "codes": coverage[1]["rows"],
+            "described": [row["description"] for row in coverage],
+            "with_parent_codes": [row["parent_codes"] for row in coverage],
+        },
+    }
+    if not complete:
+        record["retry"] = retry or "suMEDS-enrich <MEDS_ROOT>"
+    if earlier is not None and earlier.get("status") == "partial":
+        history = earlier.get("history")
+        record["history"] = [
+            *(history if isinstance(history, list) else ()),
+            {key: value for key, value in earlier.items() if key != "history"},
+        ]
+    return record
+
+
+def _record_state(record: Any) -> Any:
+    """What a record says about the table, without its times and coverage."""
+
+    if not isinstance(record, dict):
+        return None
+    sources = record.get("sources")
+    return (
+        record.get("status"),
+        {
+            name: entry.get("status")
+            for name, entry in (sources if isinstance(sources, dict) else {}).items()
+            if isinstance(entry, dict)
+        },
+        *(record.get(key) for key in ("rules", "rules_sha256", "ontology_source")),
+        record.get("options"),
+    )
+
+
+def _pack_redactions(config: EnrichmentConfig) -> dict[str, str]:
+    """A local pack source's path, which a recorded error must not hold."""
+
+    source = config.ontology_source or os.environ.get(SOURCE_ENV)
+    if not source or describe_source(config.ontology_source) != "local":
+        return {}
+    parsed = urllib.parse.urlsplit(source)
+    path = Path(
+        urllib.request.url2pathname(parsed.path) if parsed.scheme == "file" else source
+    ).expanduser()
+    return dict.fromkeys({source, str(path), str(path.resolve())}, "<PACKS_DIR>")
 
 
 #: Enrichment options recorded in ``dataset.json``, so that ``suMEDS-enrich <MEDS_ROOT>``
@@ -537,10 +698,11 @@ def record_failure(
 ) -> bool:
     """Record a failed enrichment of a MEDS ``codes.parquet`` in the ``dataset.json`` beside it.
 
-    The record has ``"enriched": false``, the :func:`provenance` ``fields`` to enrich
-    again with, a short ``error`` (see :func:`short_error`), and the ``retry`` command. A
-    record of an earlier enrichment that succeeded is kept, as ``codes.parquet`` still
-    holds that enrichment. Returns whether a record was written.
+    The record has ``"enriched": false`` and ``"status": "failed"``, the
+    :func:`provenance` ``fields`` to enrich again with, a short ``error`` (see
+    :func:`short_error`), and the ``retry`` command. A record of an earlier enrichment
+    that succeeded, completely or partially, is kept, as ``codes.parquet`` still holds
+    that enrichment. Returns whether a record was written.
     """
 
     dataset = _dataset_metadata_beside(Path(codes_path).expanduser().resolve())
@@ -553,6 +715,7 @@ def record_failure(
         dataset,
         {
             "enriched": False,
+            "status": "failed",
             **fields,
             "attempted_at": _now(),
             "error": short_error(error, redact=redact),

@@ -386,6 +386,7 @@ def test_a_failed_enrichment_keeps_the_etl_and_suMEDS_enrich_root_completes_it(
     record = _record(out)
     assert list(record) == [
         "enriched",
+        "status",
         "sumeds_version",
         "rules",
         "rules_sha256",

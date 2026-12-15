@@ -224,8 +224,10 @@ def build_enrich_parser() -> argparse.ArgumentParser:
         dest="soft_fail",
         action="store_true",
         default=None,
-        help="for ETL runs: if enrichment fails, leave the table as it was, warn "
-        "with the command to retry, record the failure in dataset.json, and exit 0",
+        help="for ETL runs: if the ontology packs cannot be read, enrich from the "
+        "Athena source and rules alone and record it as partial; if enrichment fails, "
+        "leave the table as it was. Either way, warn with the command that completes "
+        "it, record it in dataset.json, and exit 0",
     )
     failure.add_argument(
         "--strict",
@@ -252,7 +254,9 @@ def enrich_main(argv: Sequence[str] | None = None) -> int:
 
     With ``--soft-fail``, as ETLs run it, a failed enrichment leaves the table as it
     was, prints a warning with the command to retry, records the failure in the
-    MEDS ``dataset.json`` beside the table, and returns 0.
+    MEDS ``dataset.json`` beside the table, and returns 0. If only the ontology packs
+    fail, the table is enriched from its Athena source and rules, recorded as
+    ``partial``, and the warning gives the command that adds the packs later.
     """
 
     parser = build_enrich_parser()
@@ -288,19 +292,37 @@ def enrich_main(argv: Sequence[str] | None = None) -> int:
             "one of the arguments --athena-csv --athena-postgres --rules is required"
             + hint
         )
+    outcome: dict[str, Any] = {}
     try:
         output = enrich_file(
             args.input,
             args.output,
             _enrichment_from_args(args),
             verbose=args.verbose,
+            allow_partial=args.soft_fail is True,
+            retry=_command(args, _needs(args, athena=False), placeholders=True),
+            outcome=outcome,
         )
     except Exception as exc:
         if not args.soft_fail:
             parser.exit(1, f"{ENRICH_PROG}: error: {exc}\n")
         _soft_fail(args, exc)
         return 0
-    print(f"Wrote {output}")
+    if outcome["status"] == "partial":
+        failed = "; ".join(
+            f"{name}: {error}" for name, error in outcome["failed"].items()
+        )
+        print(
+            f"{ENRICH_PROG}: warning: enriched {output} partially, without what failed "
+            f"({failed or 'in an earlier run'})\n"
+            f"{ENRICH_PROG}: warning: once it can be read, complete the enrichment with:\n"
+            f"    {_command(args, _needs(args, athena=False), completing=True)}",
+            file=sys.stderr,
+        )
+    if outcome["codes_written"]:
+        print(f"Wrote {output}")
+    else:
+        print(f"Left {output} as it was: the enrichment adds nothing to it")
     return 0
 
 
@@ -595,8 +617,14 @@ def _apply_record(args: argparse.Namespace, codes: Path) -> bool:
                 "registers; pass the rules file with --rules FILE"
             )
         args.rules = Path(rules)  # as the CLI passes a name
+    sources = record.get("sources")
+    athena = sources.get("athena") if isinstance(sources, dict) else None
+    # Athena already applied to codes.parquet need not be given again to add the rules
+    # and packs, which is how a partial enrichment is completed.
+    applied = isinstance(athena, dict) and athena.get("status") == "applied"
     if (
         record.get("athena") is True
+        and not (applied and rules is not None)
         and args.athena_csv is None
         and args.athena_postgres is None
     ):
@@ -629,16 +657,7 @@ def _soft_fail(args: argparse.Namespace, error: Exception) -> None:
 
     output = args.output.expanduser().resolve()
     fields_ = _provenance_from_args(args)
-    # What the record cannot hold: (flag, value for the warning, placeholder).
-    needs = []
-    if args.rules is not None and fields_["rules"] not in registered_rules():
-        needs.append(("--rules", str(args.rules), "<RULES_FILE>"))
-    if args.athena_csv is not None:
-        needs.append(("--athena-csv", str(args.athena_csv), "<ATHENA_DIR>"))
-    if args.athena_postgres is not None:
-        needs.append(("--athena-postgres", "<CONNINFO>", "<CONNINFO>"))
-    if fields_["ontology_source"] == "local" and not os.environ.get(SOURCE_ENV):
-        needs.append(("--ontology-source", str(args.ontology_source), "<PACKS_DIR>"))
+    needs = _needs(args)
     # The error in the record names none of those paths, nor the connection.
     redact: dict[str, str] = {}
 
@@ -666,19 +685,10 @@ def _soft_fail(args: argparse.Namespace, error: Exception) -> None:
         output,
         fields_,
         error,
-        " ".join([ENRICH_PROG, "<MEDS_ROOT>", *(f"{f} {p}" for f, _, p in needs)]),
+        _command(args, needs, placeholders=True),
         redact=redact,
     )
-    # A MEDS dataset's codes are enriched again through its root, with the recorded options.
     root = output.parent.parent
-    if (
-        output == (root / meds.code_metadata_filepath)
-        and (root / meds.dataset_metadata_filepath).is_file()
-    ):
-        retry = [ENRICH_PROG, str(root)]
-    else:
-        retry = [ENRICH_PROG, str(args.input), "-o", str(args.output)]
-    retry += [item for flag, value, _ in needs for item in (flag, value)]
     note = (
         f"; recorded as not enriched in {root / meds.dataset_metadata_filepath}"
         if written
@@ -688,9 +698,70 @@ def _soft_fail(args: argparse.Namespace, error: Exception) -> None:
         f"{ENRICH_PROG}: warning: enrichment failed and {output} was left as it "
         f"was{note}: {error}\n"
         f"{ENRICH_PROG}: warning: once the cause is fixed, enrich it with:\n"
-        f"    {shlex.join(retry)}",
+        f"    {_command(args, needs)}",
         file=sys.stderr,
     )
+
+
+def _needs(
+    args: argparse.Namespace, *, athena: bool = True
+) -> list[tuple[str, str, str]]:
+    """What a record cannot hold: (flag, value for the warning, placeholder).
+
+    ``athena=False`` leaves out the Athena source, for the command that completes a
+    partial enrichment, which needs only the rules and packs.
+    """
+
+    fields_ = _provenance_from_args(args)
+    needs = []
+    if args.rules is not None and fields_["rules"] not in registered_rules():
+        needs.append(("--rules", str(args.rules), "<RULES_FILE>"))
+    if athena and args.athena_csv is not None:
+        needs.append(("--athena-csv", str(args.athena_csv), "<ATHENA_DIR>"))
+    if athena and args.athena_postgres is not None:
+        needs.append(("--athena-postgres", "<CONNINFO>", "<CONNINFO>"))
+    if fields_["ontology_source"] == "local" and not os.environ.get(SOURCE_ENV):
+        needs.append(("--ontology-source", str(args.ontology_source), "<PACKS_DIR>"))
+    return needs
+
+
+def _command(
+    args: argparse.Namespace,
+    needs: list[tuple[str, str, str]],
+    *,
+    placeholders: bool = False,
+    completing: bool = False,
+) -> str:
+    """The ``suMEDS-enrich`` command that enriches the output again, with ``needs``.
+
+    A MEDS dataset's codes are enriched again through its root, with the recorded
+    options; with ``placeholders`` (for a record), the root and the ``needs`` are
+    placeholders. Another table is enriched again from the input, or, ``completing``
+    a partial enrichment, from the output, with its rules.
+    """
+
+    output = args.output.expanduser().resolve()
+    root = output.parent.parent
+    if placeholders:
+        return " ".join(
+            [ENRICH_PROG, "<MEDS_ROOT>", *(f"{f} {p}" for f, _, p in needs)]
+        )
+    if (
+        output == (root / meds.code_metadata_filepath)
+        and (root / meds.dataset_metadata_filepath).is_file()
+    ):
+        command = [ENRICH_PROG, str(root)]
+    else:
+        source = args.output if completing else args.input
+        command = [ENRICH_PROG, str(source), "-o", str(args.output)]
+        if (
+            completing
+            and args.rules is not None
+            and all(flag != "--rules" for flag, _, _ in needs)
+        ):
+            command += ["--rules", str(args.rules)]
+    command += [item for flag, value, _ in needs for item in (flag, value)]
+    return shlex.join(command)
 
 
 def _provenance_from_args(args: argparse.Namespace) -> dict[str, Any]:

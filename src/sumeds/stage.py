@@ -40,7 +40,10 @@ def _main(cfg: Any) -> None:
     ``child_depth``, ``exclude_self_parent_code`` and ``verbose``. The enrichment is recorded in
     ``metadata/dataset.json``. If it fails, ``codes.parquet`` is left as it was, the failure is
     recorded, a warning gives the command to enrich it later (``suMEDS-enrich OUTPUT_DIR``), and
-    the stage succeeds; ``strict: true`` makes it fail instead.
+    the stage succeeds; ``strict: true`` makes it fail instead. If only the ontology packs fail
+    and an Athena source is set, the codes are enriched from it and the rules, the enrichment
+    is recorded as partial, and the same command adds the packs later, without the Athena
+    source.
     """
 
     if cfg.worker != 0:

@@ -363,13 +363,11 @@ def test_meds_extract_runs_the_declared_stage_once(packs: Path, tmp_path: Path) 
     etl.run(ontology_source=packs)
     assert (etl.out / "metadata" / "dataset.json").read_bytes() == dataset_json
 
-    # Re-running the stage on its own output changes nothing but the record's time.
+    # Re-running the stage on its own output adds nothing, so it rewrites nothing.
     (etl.out / ".logs" / "sumeds_enrich.done").unlink()
     etl.run(ontology_source=packs)
     assert etl.codes().equals(enriched)
-    record = _record(etl.out)
-    assert record["enriched"] is True
-    assert record["coverage"]["described"] == [3, 3]
+    assert (etl.out / "metadata" / "dataset.json").read_bytes() == dataset_json
 
 
 @end_to_end
