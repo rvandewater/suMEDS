@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import re
@@ -348,6 +349,132 @@ def test_csv_root_has_no_parent(athena_csv: Path) -> None:
 
     assert row["concept_id"] == 10
     assert row["parent_codes"] is None
+
+
+def _write_vocabulary(
+    directory: Path, layout: str, concept: pl.DataFrame, ancestor: pl.DataFrame
+) -> None:
+    """Write ``concept`` and ``ancestor`` in one of the vocabulary layouts."""
+
+    def gzipped(frame: pl.DataFrame, path: Path, **options) -> None:
+        with gzip.open(path, "wb") as file:
+            file.write(frame.write_csv(**options).encode())
+
+    tab = {"separator": "\t", "quote_style": "never"}
+    directory.mkdir(parents=True)
+    upper = concept.rename(str.upper)
+    if layout == "athena_tab_csv":
+        concept.write_csv(directory / "CONCEPT.csv", **tab)
+        ancestor.write_csv(directory / "CONCEPT_ANCESTOR.csv", **tab)
+    elif layout == "omop_comma_csv":
+        concept.write_csv(directory / "concept.csv")
+        ancestor.write_csv(directory / "concept_ancestor.csv")
+    elif layout == "csv_gz":
+        gzipped(upper, directory / "CONCEPT.csv.gz", **tab)
+        gzipped(ancestor, directory / "concept_ancestor.csv.gz")
+    elif layout == "csv_shards":
+        (directory / "concept").mkdir()
+        (directory / "concept" / "_SUCCESS").touch()
+        concept.head(7).write_csv(directory / "concept" / "concept_0.csv")
+        upper.slice(7).write_csv(directory / "concept" / "concept_1.csv", **tab)
+        (directory / "concept_ancestor").mkdir()
+        ancestor.write_csv(directory / "concept_ancestor" / "part-0.tsv", **tab)
+    elif layout == "parquet_shards":
+        # Shards with differing id types, and invalid_reason "" for a valid concept.
+        (directory / "concept").mkdir()
+        upper.head(7).with_columns(pl.col("CONCEPT_ID").cast(pl.Int32)).write_parquet(
+            directory / "concept" / "concept_0.parquet"
+        )
+        upper.slice(7).with_columns(
+            pl.col("CONCEPT_ID").cast(pl.String), pl.col("INVALID_REASON").fill_null("")
+        ).write_parquet(directory / "concept" / "concept_1.parquet")
+        (directory / "concept_ancestor").mkdir()
+        ancestor.rename(str.upper).write_parquet(
+            directory / "concept_ancestor" / "concept_ancestor_0.parquet"
+        )
+    else:
+        upper.write_parquet(directory / "concept.parquet")
+        ancestor.rename(str.upper).write_parquet(directory / "CONCEPT_ANCESTOR.parquet")
+
+
+def _vocabulary_frames(athena_csv: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
+    def read(name: str) -> pl.DataFrame:
+        return pl.read_csv(athena_csv / name, separator="\t", quote_char=None)
+
+    # A comma in a name, which a comma-separated export must quote.
+    concept = read("CONCEPT.csv").with_columns(
+        pl.col("concept_name").replace("Branch", "Branch, general")
+    )
+    return concept, read("CONCEPT_ANCESTOR.csv")
+
+
+def _enriched_by(directory: Path) -> pl.DataFrame:
+    frame = pl.DataFrame(
+        {
+            "code": [
+                "CMS Place of Service//02//end",
+                "ICD10CM//2024//A01",
+                "SNOMED//PARENT",
+                "TEST//BAD//end",
+            ]
+        }
+    ).lazy()
+    config = EnrichmentConfig(csv_dir=directory, child_codes=True, sibling_codes=True)
+    return enrich_metadata(frame, config).collect().sort("code")
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "omop_comma_csv",
+        "csv_gz",
+        "csv_shards",
+        "parquet_shards",
+        "single_parquet",
+    ],
+)
+def test_vocabulary_layouts_match_athena_csv(
+    athena_csv: Path, tmp_path: Path, layout: str
+) -> None:
+    """Every vocabulary layout enriches exactly as Athena's tab-separated CSV."""
+
+    concept, ancestor = _vocabulary_frames(athena_csv)
+    _write_vocabulary(tmp_path / "tab", "athena_tab_csv", concept, ancestor)
+    _write_vocabulary(tmp_path / layout, layout, concept, ancestor)
+
+    expected = _enriched_by(tmp_path / "tab")
+    assert _names(expected["parent_names"][0])["SNOMED//BRANCH"] == "Branch, general"
+    assert expected["child_codes"].list.len().sum() > 0
+    assert expected["sibling_codes"].list.len().sum() > 0
+    assert _enriched_by(tmp_path / layout).equals(expected)
+
+
+def test_vocabulary_candidates_and_mixed_shards(
+    athena_csv: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    concept, ancestor = _vocabulary_frames(athena_csv)
+    directory = tmp_path / "vocabulary"
+    _write_vocabulary(directory, "single_parquet", concept, ancestor)
+    # Parquet comes before CSV and a file before a folder; the others are ignored.
+    (directory / "CONCEPT.csv").write_text("unreadable\n")
+    (directory / "concept").mkdir()
+    (directory / "concept" / "concept_0.parquet").write_text("unreadable")
+    with caplog.at_level("INFO", logger="sumeds.enrich"):
+        enriched = _enriched_by(directory)
+    assert enriched.filter(pl.col("code") == "SNOMED//PARENT")["concept_id"][0] == 100
+    assert (
+        "vocabulary table CONCEPT: reading concept.parquet, ignoring CONCEPT.csv, "
+        "concept/ (1 shard)" in caplog.text
+    )
+    assert "vocabulary table CONCEPT_ANCESTOR: reading CONCEPT_ANCESTOR.parquet" in (
+        caplog.text
+    )
+
+    (directory / "concept.parquet").unlink()
+    (directory / "CONCEPT.csv").unlink()
+    (directory / "concept" / "concept_1.csv").write_text("concept_id\n1\n")
+    with pytest.raises(ValueError, match="mixes Parquet and CSV shards"):
+        _enriched_by(directory)
 
 
 def test_postgres_uses_batched_copy(monkeypatch: pytest.MonkeyPatch) -> None:

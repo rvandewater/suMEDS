@@ -38,6 +38,8 @@ class EnrichmentConfig:
     rules use the public ontology packs only; with ``packs: false``, rules use
     Athena only and crosswalk rules are skipped. ``loinc_hierarchy`` adds the
     LOINC Parts of the LOINC multiaxial hierarchy pack as parents of LOINC codes.
+    ``csv_dir`` is an Athena download or an OMOP vocabulary directory: per table, a
+    Parquet or CSV file or a folder of shards, as the Athena enrichment docs describe.
     """
 
     csv_dir: Path | None = None

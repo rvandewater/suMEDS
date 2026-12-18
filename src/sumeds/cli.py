@@ -41,6 +41,12 @@ from .unit_siblings import DEFAULT_UNKNOWN_UNIT_COMPONENTS, link_unit_siblings_f
 from .units import normalize_units_file
 
 ENRICH_PROG = "suMEDS-enrich"
+VOCABULARY_HELP = (
+    "Athena download or OMOP vocabulary directory. Per table (concept, "
+    "concept_ancestor; names case-insensitive) the first of table.parquet, "
+    "table.csv[.gz], table.tsv[.gz], table.txt[.gz] and a folder table/ of shards "
+    "in one format is read; a CSV's delimiter is detected from its header"
+)
 #: Options of the ``sumeds_enrich`` MEDS-Extract stage: the ``suMEDS-enrich`` options, with
 #: underscores, by type, plus ``strict``. :func:`stage_argv` turns them into arguments.
 STAGE_OPTIONS: dict[str, type] = {
@@ -129,7 +135,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument(
-        "--athena-csv", type=Path, help="enrich from an Athena CSV directory"
+        "--athena-csv",
+        "--vocabulary",
+        dest="athena_csv",
+        metavar="DIR",
+        type=Path,
+        help=f"enrich from an {VOCABULARY_HELP}",
     )
     sources.add_argument(
         "--athena-postgres", help="enrich from PostgreSQL using this psql conninfo"
@@ -206,7 +217,14 @@ def build_enrich_parser() -> argparse.ArgumentParser:
         "enrich it in place. A dataset root is always enriched in place",
     )
     sources = parser.add_mutually_exclusive_group()
-    sources.add_argument("--athena-csv", type=Path, help="Athena CSV directory")
+    sources.add_argument(
+        "--athena-csv",
+        "--vocabulary",
+        dest="athena_csv",
+        metavar="DIR",
+        type=Path,
+        help=VOCABULARY_HELP,
+    )
     sources.add_argument(
         "--athena-postgres", help="PostgreSQL connection string or conninfo"
     )

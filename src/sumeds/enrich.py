@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import io
 import json
+import logging
 import os
 import subprocess
 import warnings
@@ -28,6 +30,8 @@ from .ontology import (
     PackEntry,
     describe_source,
 )
+
+logger = logging.getLogger(__name__)
 
 #: Top-level ``metadata/dataset.json`` key in which enriching a MEDS dataset's
 #: ``codes.parquet`` records how it was enriched.
@@ -1623,8 +1627,9 @@ def _csv_matches(
     candidates: pl.LazyFrame, directory: Path, config: EnrichmentConfig
 ) -> pl.LazyFrame:
     directory = Path(directory).expanduser().resolve()
-    concepts = _scan_athena_csv(
-        directory / "CONCEPT.csv",
+    concepts = _scan_vocabulary_table(
+        directory,
+        "CONCEPT",
         {
             "concept_id": pl.Int64,
             "concept_name": pl.String,
@@ -1636,11 +1641,12 @@ def _csv_matches(
         },
     ).filter(pl.col("invalid_reason").is_null())
 
-    # If any of the hierarchy options are requested, load the CONCEPT_ANCESTOR.csv
-    # and filter out any ancestor/descendant pairs that are also reversed in the file.
+    # If any of the hierarchy options are requested, load CONCEPT_ANCESTOR and
+    # filter out any ancestor/descendant pairs that are also reversed in the table.
     if config.child_codes or config.sibling_codes or config.parent_codes:
-        hierarchy = _scan_athena_csv(
-            directory / "CONCEPT_ANCESTOR.csv",
+        hierarchy = _scan_vocabulary_table(
+            directory,
+            "CONCEPT_ANCESTOR",
             {
                 "ancestor_concept_id": pl.Int64,
                 "descendant_concept_id": pl.Int64,
@@ -1744,25 +1750,150 @@ def _csv_matches(
     )
 
 
-def _scan_athena_csv(path: Path, columns: dict[str, pl.DataType]) -> pl.LazyFrame:
-    if not path.is_file():
-        raise FileNotFoundError(f"Athena file not found: {path}")
-    with path.open(newline="", encoding="utf-8-sig") as file:
-        header = next(csv.reader(file, delimiter="\t"), [])
-    available = {name.casefold(): name for name in header}
+#: Vocabulary file suffixes, in the order a table's single file is looked for.
+_VOCABULARY_SUFFIXES = (
+    ".parquet",
+    ".csv",
+    ".csv.gz",
+    ".tsv",
+    ".tsv.gz",
+    ".txt",
+    ".txt.gz",
+)
+
+
+def _vocabulary_format(path: Path) -> str | None:
+    name = path.name.casefold()
+    if name.endswith(".parquet"):
+        return "Parquet"
+    if name.removesuffix(".gz").endswith((".csv", ".tsv", ".txt")):
+        return "CSV"
+    return None
+
+
+def _scan_vocabulary_table(
+    directory: Path, table: str, columns: dict[str, pl.DataType]
+) -> pl.LazyFrame:
+    """Scan one vocabulary table of ``directory``, as Athena or an OMOP export holds it.
+
+    Names are matched case-insensitively. The table is the first of
+    ``table.parquet``, ``table.csv``, ``table.csv.gz``, ``table.tsv``,
+    ``table.tsv.gz``, ``table.txt``, ``table.txt.gz`` and a folder ``table/`` of
+    shards in one format (Parquet, or CSV of those suffixes; searched recursively,
+    names starting with ``.`` or ``_`` skipped). Other candidates are ignored with
+    a warning. A CSV's delimiter is detected from its header line.
+    """
+
+    name = table.casefold()
+    entries: dict[str, list[Path]] = {}
+    if directory.is_dir():
+        for entry in directory.iterdir():
+            entries.setdefault(entry.name.casefold(), []).append(entry)
+    candidates: list[tuple[str, list[Path]]] = []
+    for key in (*(f"{name}{suffix}" for suffix in _VOCABULARY_SUFFIXES), name):
+        found = entries.get(key, [])
+        if len(found) > 1:
+            raise ValueError(
+                f"vocabulary table {table} is ambiguous in {directory}: "
+                f"{sorted(path.name for path in found)} differ only in case"
+            )
+        if not found:
+            continue
+        path = found[0]
+        if key != name and path.is_file():
+            candidates.append((path.name, [path]))
+        elif key == name and path.is_dir():
+            shards = sorted(
+                shard
+                for shard in path.rglob("*")
+                if shard.is_file()
+                and not shard.name.startswith((".", "_"))
+                and _vocabulary_format(shard) is not None
+            )
+            formats = {_vocabulary_format(shard) for shard in shards}
+            if len(formats) > 1:
+                raise ValueError(
+                    f"vocabulary folder {path} mixes Parquet and CSV shards; "
+                    "keep one format per table"
+                )
+            if shards:
+                plural = "" if len(shards) == 1 else "s"
+                candidates.append(
+                    (f"{path.name}/ ({len(shards):,} shard{plural})", shards)
+                )
+    if not candidates:
+        raise FileNotFoundError(
+            f"vocabulary table {table} not found in {directory}: tried {name}.parquet, "
+            f"{name}.csv[.gz], {name}.tsv[.gz], {name}.txt[.gz] and a folder {name}/ "
+            "of such shards (names are case-insensitive)"
+        )
+    (source, paths), *ignored = candidates
+    if ignored:
+        logger.warning(
+            "vocabulary table %s: reading %s, ignoring %s",
+            table,
+            source,
+            ", ".join(other for other, _ in ignored),
+        )
+    else:
+        logger.info("vocabulary table %s: reading %s", table, source)
+    # Each file is scanned on its own: shards may differ in column case, order,
+    # delimiter and type (Int32, Int64, Decimal or string identifiers).
+    frames = [
+        _scan_vocabulary_parquet(path, columns)
+        if _vocabulary_format(path) == "Parquet"
+        else _scan_vocabulary_csv(path, columns)
+        for path in paths
+    ]
+    return frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical")
+
+
+def _vocabulary_columns(
+    path: Path, names: Sequence[str], columns: dict[str, pl.DataType]
+) -> list[pl.Expr]:
+    available = {name.strip('"').casefold(): name for name in names}
     missing = set(columns) - set(available)
     if missing:
         raise ValueError(f"{path.name} is missing columns: {sorted(missing)}")
+    expressions = []
+    for name, dtype in columns.items():
+        column = pl.col(available[name]).cast(dtype, strict=False)
+        # An empty string is null, so that an empty invalid_reason is valid.
+        if dtype == pl.String:
+            column = pl.when(column != "").then(column)
+        expressions.append(column.alias(name))
+    return expressions
+
+
+def _scan_vocabulary_parquet(
+    path: Path, columns: dict[str, pl.DataType]
+) -> pl.LazyFrame:
+    frame = pl.scan_parquet(path)
+    names = frame.collect_schema().names()
+    return frame.select(_vocabulary_columns(path, names, columns))
+
+
+def _scan_vocabulary_csv(path: Path, columns: dict[str, pl.DataType]) -> pl.LazyFrame:
+    opener = gzip.open if path.name.casefold().endswith(".gz") else open
+    with opener(path, "rt", newline="", encoding="utf-8-sig") as file:
+        line = file.readline()
+    # Athena's downloads are tab-separated and unquoted: their concept names hold
+    # stray quotes. OMOP exports are usually comma-separated with standard quoting.
+    separator = max(("\t", ",", ";", "|"), key=line.count)
+    quote_char = None if separator == "\t" else '"'
+    reader = csv.reader(
+        [line],
+        delimiter=separator,
+        quoting=csv.QUOTE_NONE if quote_char is None else csv.QUOTE_MINIMAL,
+    )
+    header = next(reader, [])
     return pl.scan_csv(
         path,
-        separator="\t",
+        separator=separator,
+        quote_char=quote_char,
         null_values=[""],
-        schema_overrides={available[name]: dtype for name, dtype in columns.items()},
-        quote_char=None,
-    ).select(
-        pl.col(available[name]).cast(dtype, strict=False).alias(name)
-        for name, dtype in columns.items()
-    )
+        infer_schema_length=0,
+    ).select(_vocabulary_columns(path, header, columns))
 
 
 def _postgres_matches(
