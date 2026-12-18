@@ -113,7 +113,7 @@ also takes:
 
 | Option | Meaning |
 |---|---|
-| `--soft-fail` | For ETL runs: if enrichment fails, leave the table as it was, print a warning with the command to retry, record the failure in the dataset's `dataset.json`, and exit 0 |
+| `--soft-fail` | For ETL runs: if enrichment fails, leave the table as it was, print a warning with the command to retry, record the failure in the dataset's `dataset.json`, and exit 0. If only the packs fail and an Athena source is set, enrich partially instead (see [Offline builds](#offline-builds-and-completing-enrichment-later)) |
 | `--strict` | Exit with an error if enrichment fails: the default for `suMEDS-enrich`, and the way to turn off the soft failure of `suMEDS-extract` |
 | `--prefetch` | Instead of enriching, download the whole ontology pack release into the cache for later `--offline` runs (see [Clusters without internet access](#clusters-without-internet-access-on-compute-nodes)) |
 
@@ -169,6 +169,9 @@ marks the stage done either way, so a later `meds-extract-run` does not try
 again. To run the stage itself again, delete `OUTPUT_DIR/.logs/sumeds_enrich.done`
 and run the same command; enriching the enriched cohort again gives the same
 `codes.parquet`. With `strict: true`, a failed enrichment fails the run instead.
+If only the packs fail and the stage has an Athena source, it enriches from
+that source and the rules and records a partial enrichment (see
+[Offline builds](#offline-builds-and-completing-enrichment-later)).
 
 ## Run an ETL and enrich it with suMEDS-extract
 
@@ -245,6 +248,40 @@ over and enrich from that directory:
 ```bash
 suMEDS-enrich /data/mc_med_meds --ontology-source /media/sumeds-ontologies/ontologies
 ```
+
+## Offline builds and completing enrichment later
+
+With an Athena source (`--athena-csv`, `--athena-postgres`, or the stage's
+`athena_csv`, such as an OMOP dataset's own vocabulary) and `--soft-fail` (the
+stage's default), ontology packs that cannot be read, on a compute node
+without internet access or in an `--offline` run with an empty cache, do not
+fail the enrichment. `codes.parquet` is enriched from the Athena source and
+the rules, so its `parent_codes`, descriptions and concept fields are kept even
+when that vocabulary is deleted afterwards, as an ETL deletes its
+intermediates. `dataset.json` records `"status": "partial"`, its `sources` say
+why the packs failed, and the warning gives the command that adds them:
+
+```text
+suMEDS-enrich: warning: enriched /data/omop_meds/metadata/codes.parquet partially, without what failed (packs: OntologyPackError: could not download ...)
+suMEDS-enrich: warning: once it can be read, complete the enrichment with:
+    suMEDS-enrich /data/omop_meds
+```
+
+Run it where the packs can be read, or add `--ontology-source DIR`. It needs no
+Athena source: enrichment only adds to `codes.parquet`, so what Athena added
+stays, and the packs add their titles and ancestors. The result is the
+`codes.parquet` of one run with both sources, with one possible difference: a
+parent that only Athena knew is looked up in the packs as well, which can add
+its ancestors. The record becomes `"status": "complete"`, with the partial run
+in `history`. Running the command again changes nothing.
+
+`codes.parquet` and then `dataset.json` are each written to a temporary file
+and renamed. If the second write fails, the same command finds nothing to add
+to the table and writes the record. A run that changes neither file, such as
+a repeat, or a `--soft-fail` completion whose packs still cannot be read,
+writes neither. Without `--soft-fail` (the `suMEDS-enrich` default), with
+`--strict` (`strict: true` in the stage), or without an Athena source, a pack
+failure fails the enrichment as before and nothing is written.
 
 ## Clusters without internet access on compute nodes
 

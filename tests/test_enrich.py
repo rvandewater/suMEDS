@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import subprocess
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 
@@ -917,12 +918,14 @@ def test_standalone_enriches_in_place(athena_csv: Path, tmp_path: Path, capsys) 
 
 _RECORD_KEYS = [
     "enriched",
+    "status",
     "sumeds_version",
     "rules",
     "rules_sha256",
     "ontology_source",
     "athena",
     "options",
+    "sources",
     "enriched_at",
     "coverage",
 ]
@@ -961,7 +964,8 @@ def test_enriching_a_meds_root_in_place_records_it_in_dataset_json(
     assert {key: written[key] for key in original} == original
     record = written["sumeds_enrichment"]
     assert list(record) == _RECORD_KEYS
-    assert record["enriched"] is True
+    assert record["enriched"] is True and record["status"] == "complete"
+    assert record["sources"] == {"athena": {"status": "applied"}}
     assert record["sumeds_version"] == version("sumeds")
     assert record["rules"] is None and record["rules_sha256"] is None
     assert record["ontology_source"] is None
@@ -977,8 +981,13 @@ def test_enriching_a_meds_root_in_place_records_it_in_dataset_json(
     }
     assert [p.name for p in metadata.iterdir() if p.name.startswith(".")] == []
 
-    # Enriching again replaces the record: same place, the new coverage.
+    # Enriching again adds nothing, so neither file is rewritten.
+    before = codes.read_bytes(), dataset_json.read_bytes()
     enrich_file(codes, codes, config)
+    assert (codes.read_bytes(), dataset_json.read_bytes()) == before
+
+    # With other options, the record is replaced: same place, the new coverage.
+    enrich_file(codes, codes, replace(config, child_codes=True))
     again = json.loads(dataset_json.read_text())
     assert list(again) == list(written)
     assert again["sumeds_enrichment"]["coverage"] == {

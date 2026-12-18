@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 import urllib.request
 from pathlib import Path
 
@@ -1316,6 +1317,160 @@ def test_no_packs_uses_athena_only(
     assert "labs [crosswalk, LOINC, pack]: 0 matched, skipped (packs disabled)" in out
     with pytest.raises(ValueError, match="packs: false needs an Athena source"):
         EnrichmentConfig(rules=rules, packs=False)
+
+
+# OMOP-style codes: in the local vocabulary and the packs (I50.23), only in the packs
+# (A04.72, 2160-0), only in the local vocabulary (SNOMED), in neither.
+OMOP_CODES = [
+    "ICD10CM//I50.23",
+    "ICD10CM//A04.72",
+    "SNOMED//100",
+    "LOINC//2160-0",
+    "OMOP_measurement//foo",
+]
+
+
+def _partial_enrichment(
+    packs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, Path]:
+    """A MEDS root enriched with --soft-fail while the packs cannot be downloaded."""
+
+    vocabulary = tmp_path / "omop_pre_meds"
+    vocabulary.mkdir()
+    pl.DataFrame(
+        [
+            (1, "Athena HF acute", "ICD10CM", "I50.23", None),
+            (2, "Athena HF systolic", "ICD10CM", "I50.2", None),
+            (3, "Athena HF", "ICD10CM", "I50", None),
+            (10, "Snomed child", "SNOMED", "100", "S"),
+            (11, "Snomed parent", "SNOMED", "101", "S"),
+            (12, "Snomed root", "SNOMED", "102", "S"),
+        ],
+        schema=[
+            "concept_id",
+            "concept_name",
+            "vocabulary_id",
+            "concept_code",
+            "standard_concept",
+        ],
+        orient="row",
+    ).with_columns(
+        domain_id=pl.lit("Condition"), invalid_reason=pl.lit(None, pl.String)
+    ).write_csv(vocabulary / "CONCEPT.csv", separator="\t")
+    pl.DataFrame(
+        [(11, 10, 1), (12, 10, 2), (12, 11, 1)],
+        schema=[
+            "ancestor_concept_id",
+            "descendant_concept_id",
+            "min_levels_of_separation",
+        ],
+        orient="row",
+    ).write_csv(vocabulary / "CONCEPT_ANCESTOR.csv", separator="\t")
+    metadata = tmp_path / "meds" / "metadata"
+    metadata.mkdir(parents=True)
+    pl.DataFrame(
+        {"code": OMOP_CODES, "description": [None, None, None, None, "kept"]},
+        schema={"code": pl.String, "description": pl.String},
+    ).with_columns(parent_codes=pl.lit(None, pl.List(pl.String))).write_parquet(
+        metadata / "codes.parquet"
+    )
+    (metadata / "dataset.json").write_text('{"dataset_name": "OMOP_DEMO"}')
+    rules = tmp_path / "omop_rules.yaml"
+    rules.write_text("schema: sumeds-rules/0.1\n")
+    monkeypatch.setenv("SUMEDS_ONTOLOGY_SOURCE", str(packs))
+
+    def no_network(self, relative, *args, **kwargs):
+        raise OntologyPackError(f"could not download {relative}: no network")
+
+    with monkeypatch.context() as offline:
+        offline.setattr(OntologyPacks, "_get", no_network)
+        argv = [str(metadata / "codes.parquet"), "-o", str(metadata / "codes.parquet")]
+        argv += ["--athena-csv", str(vocabulary), "--rules", str(rules)]
+        assert enrich_main([*argv, "--soft-fail", "--no-verbose"]) == 0
+    return metadata, vocabulary, rules
+
+
+def test_a_partial_enrichment_keeps_the_local_vocabulary_and_completes_later(
+    packs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    # One run with every source, for comparison.
+    single = tmp_path / "single.parquet"
+    metadata, vocabulary, rules = _partial_enrichment(packs, tmp_path, monkeypatch)
+    codes, dataset_json = metadata / "codes.parquet", metadata / "dataset.json"
+    unenriched = pl.DataFrame(
+        {"code": OMOP_CODES, "description": [None, None, None, None, "kept"]},
+        schema={"code": pl.String, "description": pl.String},
+    ).with_columns(parent_codes=pl.lit(None, pl.List(pl.String)))
+    unenriched.write_parquet(tmp_path / "unenriched.parquet")
+    config = EnrichmentConfig(rules=rules, csv_dir=vocabulary)
+    enrich_file(tmp_path / "unenriched.parquet", single, config)
+
+    # Without the packs, the local vocabulary's parents are there all the same ...
+    rows = {row["code"]: row for row in pl.read_parquet(codes).to_dicts()}
+    assert rows["SNOMED//100"]["parent_codes"] == ["SNOMED//101", "SNOMED//102"]
+    assert rows["ICD10CM//I50.23"]["parent_codes"] == [
+        "ICD10CM//I50",
+        "ICD10CM//I50.2",
+    ]
+    assert rows["ICD10CM//A04.72"]["description"] is None  # only a pack has it
+    # ... and the record says what is missing, and how to add it.
+    record = json.loads(dataset_json.read_text())["sumeds_enrichment"]
+    assert record["enriched"] is True and record["status"] == "partial"
+    assert record["sources"] == {
+        "athena": {"status": "applied"},
+        "rules": {"status": "applied"},
+        "packs": {
+            "status": "failed",
+            "error": "OntologyPackError: could not download index.json: no network",
+        },
+    }
+    assert record["retry"] == "suMEDS-enrich <MEDS_ROOT> --rules <RULES_FILE>"
+    root = metadata.parent
+    assert f"    suMEDS-enrich {root} --rules {rules}\n" in capsys.readouterr().err
+
+    # The local vocabulary is gone (an ETL's intermediates); the packs are back.
+    shutil.rmtree(vocabulary)
+    completion = [str(root), "--rules", str(rules), "--no-verbose"]
+    assert enrich_main(completion) == 0
+    assert pl.read_parquet(codes).equals(pl.read_parquet(single))
+    assert pl.read_parquet(codes)["description"].null_count() == 0  # packs added
+    record = json.loads(dataset_json.read_text())["sumeds_enrichment"]
+    assert record["status"] == "complete" and record["athena"] is True
+    assert {name: entry["status"] for name, entry in record["sources"].items()} == {
+        "athena": "applied",
+        "rules": "applied",
+        "packs": "applied",
+    }
+    assert "retry" not in record
+    assert [run["status"] for run in record["history"]] == ["partial"]
+
+    # Completing a complete enrichment changes nothing, not even the record's time.
+    before = codes.read_bytes(), dataset_json.read_bytes()
+    assert enrich_main(completion) == 0
+    assert (codes.read_bytes(), dataset_json.read_bytes()) == before
+
+
+def test_a_failed_completion_leaves_the_files_and_strict_fails(
+    packs: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    metadata, vocabulary, rules = _partial_enrichment(packs, tmp_path, monkeypatch)
+    codes, dataset_json = metadata / "codes.parquet", metadata / "dataset.json"
+    before = codes.read_bytes(), dataset_json.read_bytes()
+    monkeypatch.setenv("SUMEDS_ONTOLOGY_SOURCE", str(tmp_path / "no-packs"))
+    completion = [str(metadata.parent), "--rules", str(rules), "--no-verbose"]
+    # Still no packs: a soft-failing completion writes nothing and warns again ...
+    assert enrich_main([*completion, "--soft-fail"]) == 0
+    assert "complete the enrichment with" in capsys.readouterr().err
+    assert (codes.read_bytes(), dataset_json.read_bytes()) == before
+    # ... and a strict one fails, as does a first strict run.
+    for argv in (
+        completion,
+        [*completion[:1], "--athena-csv", str(vocabulary), *completion[1:]],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            enrich_main([*argv, "--strict"])
+        assert exc.value.code == 1
+        assert (codes.read_bytes(), dataset_json.read_bytes()) == before
 
 
 HIERARCHY_ONLY = {
