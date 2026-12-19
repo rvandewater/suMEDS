@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import re
 import subprocess
 import urllib.parse
 import urllib.request
@@ -15,6 +16,7 @@ import warnings
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from importlib.metadata import version
+from importlib.resources import files
 from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
 from uuid import uuid4
@@ -26,12 +28,16 @@ from tqdm.auto import tqdm
 from .config import EnrichmentConfig
 from .io import MAP_DTYPE, output_format, scan_table, sink_table
 from .ontology import (
+    DEFAULT_REF,
     CrosswalkRule,
     OntologyPackError,
     OntologyPacks,
-    SOURCE_ENV,
     PackEntry,
+    default_cache_dir,
     describe_source,
+    registered_rules,
+    resolve_source,
+    source_cache_dir,
 )
 
 logger = logging.getLogger(__name__)
@@ -447,11 +453,13 @@ def enrich_file(
     With ``allow_partial`` and an Athena source, ontology packs that cannot be read
     (no network, an empty ``offline`` cache) do not fail the enrichment: the codes
     are enriched from Athena and the rules, and the record's ``status`` is
-    ``partial``, its ``sources`` say why the packs failed, and ``retry`` (by default
+    ``partial``, its ``sources`` say why the packs failed (naming no local path, see
+    :func:`record_redactions`), and ``retry`` (by default
     ``suMEDS-enrich <MEDS_ROOT>``) completes it. That command, run once the packs
     can be read, adds the packs to the enriched table without the Athena source.
     ``outcome``, if given, is filled with the ``status``, the ``failed`` sources (name
-    to error) and whether ``codes_written`` and ``record_written``.
+    to error, with its paths, for a warning on the console) and whether
+    ``codes_written`` and ``record_written``.
     """
 
     input_path = Path(input_path).expanduser().resolve()
@@ -500,29 +508,35 @@ def enrich_file(
             progress.update()
         finally:
             staged.unlink(missing_ok=True)
-    failed = {
-        name: short_error(error, redact=_pack_redactions(config))
-        for name, error in stats.get("failed", {}).items()
-    }
-    status = "partial" if failed else "complete"
+    errors = stats.get("failed", {})
+    status = "partial" if errors else "complete"
     record_written = False
     if dataset is not None:
+        redact = record_redactions(
+            output_path,
+            input_path=input_path,
+            athena_csv=config.csv_dir,
+            athena_postgres=config.postgres,
+            ontology_source=config.ontology_source,
+            ontology_ref=config.ontology_ref,
+        )
         earlier = dataset.metadata.get(DATASET_RECORD_KEY)
         record = _record(
             config,
             coverage,
-            failed,
+            {name: short_error(error, redact=redact) for name, error in errors.items()},
             earlier if in_place and isinstance(earlier, dict) else None,
             retry,
         )
         status = record["status"]
         if changed or _record_state(record) != _record_state(earlier):
-            _write_dataset_metadata(dataset, record)
+            _write_dataset_metadata(dataset, record, redact)
             record_written = True
     if outcome is not None:
         outcome.update(
             status=status,
-            failed=failed,
+            # For the console, which may name local paths.
+            failed={name: short_error(error) for name, error in errors.items()},
             codes_written=changed,
             record_written=record_written,
         )
@@ -623,17 +637,122 @@ def _record_state(record: Any) -> Any:
     )
 
 
-def _pack_redactions(config: EnrichmentConfig) -> dict[str, str]:
-    """A local pack source's path, which a recorded error must not hold."""
+def record_redactions(
+    codes_path: str | Path | None = None,
+    *,
+    input_path: str | Path | None = None,
+    athena_csv: str | Path | None = None,
+    athena_postgres: str | None = None,
+    rules: str | Path | None = None,
+    ontology_source: str | None = None,
+    ontology_ref: str = DEFAULT_REF,
+) -> dict[str, str]:
+    """The local paths a record must not hold, each mapped to its placeholder.
 
-    source = config.ontology_source or os.environ.get(SOURCE_ENV)
-    if not source or describe_source(config.ontology_source) != "local":
-        return {}
-    parsed = urllib.parse.urlsplit(source)
-    path = Path(
-        urllib.request.url2pathname(parsed.path) if parsed.scheme == "file" else source
-    ).expanduser()
-    return dict.fromkeys({source, str(path), str(path.resolve())}, "<PACKS_DIR>")
+    ``dataset.json`` travels with a dataset, so errors written to it name none of: the
+    home directory (``<HOME>``), the ontology pack cache (``<CACHE_DIR>``), the MEDS
+    root of ``codes_path`` (``<MEDS_ROOT>``), an ``input_path`` outside it
+    (``<CODES_FILE>``), the Athena download (``<ATHENA_DIR>``) or connection
+    (``<CONNINFO>``), the ``rules`` file, given by path or registered name
+    (``<RULES_FILE>``), and a local pack source (``<PACKS_DIR>``). Each path is mapped
+    as given, absolute and resolved, as errors may quote any of them. The longest
+    path wins, so an Athena download inside the dataset root is ``<ATHENA_DIR>``.
+    """
+
+    redact: dict[str, str] = {}
+
+    def hide(value: str | Path | None, placeholder: str) -> None:
+        if value is None:
+            return
+        try:
+            path = Path(value).expanduser()
+            forms = {str(value), str(path), str(path.absolute()), str(path.resolve())}
+        except (OSError, RuntimeError):  # no home directory to expand ``~`` to
+            return
+        for form in forms:
+            form = form.rstrip("/")
+            # A bare name (a registered rules name) or the file system root is no path.
+            if len(Path(form).parts) > 1:
+                redact[form] = placeholder
+
+    hide("~", "<HOME>")
+    source = resolve_source(ontology_source, ontology_ref)
+    try:
+        hide(default_cache_dir(), "<CACHE_DIR>")
+        # The source's own directory, whose name holds the source URL.
+        hide(source_cache_dir(source), "<CACHE_DIR>")
+    except RuntimeError:  # no home directory for the default cache
+        pass
+    root = None
+    if codes_path is not None:
+        root = Path(codes_path).expanduser().absolute().parent.parent
+        hide(root, "<MEDS_ROOT>")
+    if input_path is not None:
+        table = Path(input_path).expanduser().absolute()
+        if root is None or not table.is_relative_to(root):
+            hide(table, "<CODES_FILE>")
+    hide(athena_csv, "<ATHENA_DIR>")
+    if athena_postgres:
+        redact[athena_postgres] = "<CONNINFO>"
+    if rules is not None:
+        hide(_rules_file(rules), "<RULES_FILE>")
+    if describe_source(source) == "local":
+        parsed = urllib.parse.urlsplit(source)
+        if parsed.scheme == "file":
+            redact[source] = "<PACKS_DIR>"
+            source = urllib.request.url2pathname(parsed.path)
+        hide(source, "<PACKS_DIR>")
+    return redact
+
+
+def _rules_file(rules: str | Path) -> Path | None:
+    """The file of ``rules``, a path or registered name, whether or not it exists."""
+
+    entry = registered_rules().get(str(rules))
+    if entry is None:
+        return Path(rules)
+    module, _, filename = entry.partition(":")
+    try:
+        return Path(str(files(module) / filename)) if module and filename else None
+    except (ImportError, TypeError, ValueError):  # registered_rules_path says why
+        return None
+
+
+#: A URL, with what is not kept of it: user info, query and fragment. Punctuation that
+#: ends a sentence or precedes a message (``index.json: <urlopen error ...>``) is kept.
+_URL = re.compile(
+    r"\b(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*://)(?:[^\s/?#@'\"<>]*@)?"
+    r"(?P<location>[^\s?#'\"<>]*?)(?:[?#][^\s'\"<>]*?)?(?=[.,;:)\]]*(?:[\s'\"<>]|$))"
+)
+
+
+def _redact(text: str, redact: Mapping[str, str]) -> str:
+    """``text`` with each ``redact`` path replaced, and URLs without credentials.
+
+    A path is replaced where it is a whole path or the start of one, so ``/data/x``
+    is in ``/data/x/CONCEPT.csv`` and ``'/data/x'``, but not in ``/data/xy``.
+    """
+
+    paths = sorted(filter(None, redact), key=len, reverse=True)
+    if paths:
+        # The longest path that matches at a position is replaced, in one pass.
+        pattern = re.compile(
+            r"(?<![\w.-])(?:" + "|".join(map(re.escape, paths)) + r")(?![\w-]|\.\w)"
+        )
+        text = pattern.sub(lambda match: redact[match.group()], text)
+    return _URL.sub(lambda match: match["scheme"] + match["location"], text)
+
+
+def _redacted(value: Any, redact: Mapping[str, str]) -> Any:
+    """``value`` (a record) with :func:`_redact` applied to every string in it."""
+
+    if isinstance(value, str):
+        return _redact(value, redact)
+    if isinstance(value, dict):
+        return {key: _redacted(item, redact) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redacted(item, redact) for item in value]
+    return value
 
 
 #: Enrichment options recorded in ``dataset.json``, so that ``suMEDS-enrich <MEDS_ROOT>``
@@ -704,17 +823,21 @@ def record_failure(
 
     The record has ``"enriched": false`` and ``"status": "failed"``, the
     :func:`provenance` ``fields`` to enrich again with, a short ``error`` (see
-    :func:`short_error`), and the ``retry`` command. A record of an earlier enrichment
-    that succeeded, completely or partially, is kept, as ``codes.parquet`` still holds
-    that enrichment. Returns whether a record was written.
+    :func:`short_error`), and the ``retry`` command. The record names none of the
+    :func:`record_redactions` of ``codes_path``, nor the paths ``redact`` adds. A record
+    of an earlier enrichment that succeeded, completely or partially, is kept, as
+    ``codes.parquet`` still holds that enrichment. Returns whether a record was
+    written.
     """
 
-    dataset = _dataset_metadata_beside(Path(codes_path).expanduser().resolve())
+    codes_path = Path(codes_path).expanduser().resolve()
+    dataset = _dataset_metadata_beside(codes_path)
     if dataset is None:
         return False
     earlier = dataset.metadata.get(DATASET_RECORD_KEY)
     if isinstance(earlier, dict) and earlier.get("enriched") is True:
         return False
+    redact = {**record_redactions(codes_path), **(redact or {})}
     _write_dataset_metadata(
         dataset,
         {
@@ -725,6 +848,7 @@ def record_failure(
             "error": short_error(error, redact=redact),
             "retry": retry,
         },
+        redact,
     )
     return True
 
@@ -734,10 +858,11 @@ def short_error(
 ) -> str:
     """One line naming ``error``, for a record that must not hold table values.
 
-    Messages of configuration, file, network and pack errors are kept, on one line and
-    with each ``redact`` key (a local path, say) replaced by its value. Other errors,
-    such as Polars and Arrow errors, whose messages can quote values, are named by
-    their type only.
+    Messages of configuration, file, network and pack errors are kept, on one line,
+    with each ``redact`` key (a local path, see :func:`record_redactions`) replaced by
+    its value and URLs without user info, query or fragment. Other errors, such as
+    Polars and Arrow errors, whose messages can quote values, are named by their type
+    only.
     """
 
     name = type(error).__name__
@@ -747,11 +872,8 @@ def short_error(
         "pyarrow",
     }:
         return name
-    message = " ".join(str(error).split())
-    # Longest first, so that a path is replaced before a path it contains.
-    for secret in sorted(redact or {}, key=len, reverse=True):
-        if secret:
-            message = message.replace(secret, (redact or {})[secret])
+    # Redacted before it is shortened, which could cut a path in two.
+    message = _redact(" ".join(str(error).split()), redact or {})
     text = f"{name}: {message}" if message else name
     return text if len(text) <= 300 else text[:297] + "..."
 
@@ -802,10 +924,17 @@ def _dataset_metadata_beside(codes_path: Path) -> _DatasetMetadata | None:
     )
 
 
-def _write_dataset_metadata(dataset: _DatasetMetadata, record: dict[str, Any]) -> None:
-    """Atomically add or replace the record, keeping every other key in its place."""
+def _write_dataset_metadata(
+    dataset: _DatasetMetadata, record: dict[str, Any], redact: Mapping[str, str]
+) -> None:
+    """Atomically add or replace the record, keeping every other key in its place.
 
-    metadata = {**dataset.metadata, DATASET_RECORD_KEY: record}
+    Every string of the record is redacted (see :func:`_redact`): its errors, ``retry``,
+    and what it keeps of earlier records (``history``, ``sources``), which suMEDS
+    0.6.12 wrote with these paths.
+    """
+
+    metadata = {**dataset.metadata, DATASET_RECORD_KEY: _redacted(record, redact)}
     meds.DatasetMetadataSchema.validate(metadata)
     text = json.dumps(metadata, ensure_ascii=False, indent=dataset.indent)
     staged = dataset.path.with_name(f".{dataset.path.name}.{uuid4().hex}.tmp")

@@ -482,8 +482,8 @@ def test_custom_runners_soft_fail_on_broken_rules(
     assert record["rules_sha256"] == _sha(
         registered.with_name("broken.yaml").read_bytes()
     )
-    assert record["error"].startswith("ValueError: ")
-    assert "'schema' must be" in record["error"]
+    # The installed rules file's path is not recorded either.
+    assert record["error"].startswith("ValueError: <RULES_FILE>: 'schema' must be")
     assert f"suMEDS-enrich {out}" in capsys.readouterr().err
 
     # A rules file that is not registered must be given again, and the record says so.
@@ -511,6 +511,51 @@ def test_custom_runners_soft_fail_on_broken_rules(
     assert record["retry"] == "suMEDS-enrich <MEDS_ROOT> --athena-csv <ATHENA_DIR>"
     assert str(athena) not in (out / "metadata" / "dataset.json").read_text()
     assert codes.read_bytes() == before
+
+
+@pytest.mark.parametrize("athena", [False, True], ids=["failed", "partial"])
+def test_recorded_errors_name_no_local_paths(
+    registered: Path,
+    network: _Network,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    athena: bool,
+) -> None:
+    # Packs that cannot be read, as on a compute node: offline, with an empty cache.
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    out = home / "meds"
+    (out / "metadata").mkdir(parents=True)
+    codes = out / "metadata" / "codes.parquet"
+    pl.DataFrame({"code": ["DX//A|B", "DX//A"]}).write_parquet(codes)
+    (out / "metadata" / "dataset.json").write_text('{"dataset_name": "DEMO"}')
+    argv = [str(codes), "-o", str(codes), "--rules", "PACKED", "--offline"]
+    if athena:  # with an Athena source, the enrichment is partial instead of failed
+        vocabulary = home / "athena"
+        vocabulary.mkdir()
+        (vocabulary / "CONCEPT.csv").write_text(
+            "concept_id\tconcept_name\tdomain_id\tvocabulary_id\tconcept_code\t"
+            "standard_concept\tinvalid_reason\n1\tAlpha\tCondition\tICD10CM\tA\tS\t\n"
+        )
+        (vocabulary / "CONCEPT_ANCESTOR.csv").write_text(
+            "ancestor_concept_id\tdescendant_concept_id\tmin_levels_of_separation\n"
+            "1\t1\t0\n"
+        )
+        argv += ["--athena-csv", str(vocabulary)]
+    assert enrich_main([*argv, "--soft-fail", "--no-verbose"]) == 0
+    record = _record(out)
+    assert record["status"] == ("partial" if athena else "failed")
+    # The error still says what went wrong, without the cache directory ...
+    error = record["sources"]["packs"]["error"] if athena else record["error"]
+    assert error == (
+        "OntologyPackError: index.json is not in the ontology cache <CACHE_DIR>; "
+        "run once without --offline or use a local --ontology-source"
+    )
+    # ... and dataset.json names no local path; the console warning keeps them.
+    text = (out / "metadata" / "dataset.json").read_text()
+    assert str(tmp_path) not in text and str(tmp_path.resolve()) not in text
+    assert str(tmp_path / "cache") in capsys.readouterr().err
 
 
 def _write_record(out: Path, **record) -> None:

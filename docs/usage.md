@@ -259,7 +259,9 @@ fail the enrichment. `codes.parquet` is enriched from the Athena source and
 the rules, so its `parent_codes`, descriptions and concept fields are kept even
 when that vocabulary is deleted afterwards, as an ETL deletes its
 intermediates. `dataset.json` records `"status": "partial"`, its `sources` say
-why the packs failed, and the warning gives the command that adds them:
+why the packs failed (without local paths: the cache directory is `<CACHE_DIR>`,
+see [Recorded in dataset.json](enrichment.md#recorded-in-datasetjson)), and the
+warning gives the command that adds them:
 
 ```text
 suMEDS-enrich: warning: enriched /data/omop_meds/metadata/codes.parquet partially, without what failed (packs: OntologyPackError: could not download ...)

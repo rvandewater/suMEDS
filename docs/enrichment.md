@@ -441,7 +441,7 @@ This covers the `sumeds_enrich` MEDS-Extract stage, `suMEDS-extract`,
 | `ontology_source` | The pack source when rules use the packs: `rvandewater/sumeds-ontologies@<ref>` by default, the URL of another remote source (without credentials or query), or `local`; otherwise `null` |
 | `athena` | Whether an Athena download (CSV directory or PostgreSQL) was used. Its location is never written |
 | `options` | The hierarchy and pack options, so that `suMEDS-enrich MEDS_ROOT` can enrich again with them |
-| `sources` | Each source used, `athena`, `rules` and `packs`, with its `status`: `applied`, or `failed` with a one-line `error`. A source an earlier run applied keeps its entry |
+| `sources` | Each source used, `athena`, `rules` and `packs`, with its `status`: `applied`, or `failed` with a one-line `error` that names no local path (see below). A source an earlier run applied keeps its entry |
 | `enriched_at` | UTC time of the enrichment, ISO 8601 |
 | `coverage` | Rows of `codes.parquet` (`codes`), and rows with a `description` and with `parent_codes`, as `[before, after]` |
 | `retry` | Only when `partial`: the command that completes the enrichment |
@@ -455,9 +455,29 @@ leaves `codes.parquet` as it was and records `"enriched": false` and
 `"error": "OntologyPackError: could not download https://...index.json: <urlopen error ...>"`
 and `"retry": "suMEDS-enrich <MEDS_ROOT>"`. The error is kept short and holds
 no table values: errors whose messages could quote them (Polars, Arrow,
-PostgreSQL) are named by their type only, and the paths the record does not
-keep (Athena, a rules file, a local pack source) and a PostgreSQL connection
-string are replaced by placeholders such as `<ATHENA_DIR>`.
+PostgreSQL) are named by their type only.
+
+`dataset.json` travels with the dataset, so no error in the record names a
+local path, whether the record failed or is partial (`sources`). Each path is
+replaced by a placeholder, keeping the message useful, for example
+`"OntologyPackError: index.json is not in the ontology cache <CACHE_DIR>; run once without --offline or use a local --ontology-source"`:
+
+| Path | Placeholder |
+|---|---|
+| The ontology pack cache (`${XDG_CACHE_HOME:-~/.cache}/sumeds/ontologies`) | `<CACHE_DIR>` |
+| The dataset root, with its `metadata/codes.parquet` | `<MEDS_ROOT>` |
+| An input table outside the dataset root | `<CODES_FILE>` |
+| The Athena download (`--athena-csv`) | `<ATHENA_DIR>` |
+| The PostgreSQL connection string (`--athena-postgres`) | `<CONNINFO>` |
+| The rules file, also one an installed package registers | `<RULES_FILE>` |
+| A local pack source (`--ontology-source DIR`) | `<PACKS_DIR>` |
+| The home directory, for any other path in it | `<HOME>` |
+
+URLs keep their host and path, so the release a download failed for is still
+named, but lose their user info, query and fragment, which can hold
+credentials. The `retry` command holds placeholders only, and an earlier record
+kept in `history` or `sources` is cleaned of the same paths when the record is
+written again.
 If the dataset already has the record of a successful enrichment, complete or
 partial, `codes.parquet` still holds that enrichment, so that record is kept. See
 [Enrich a MEDS dataset later](usage.md#enrich-a-meds-dataset-later).

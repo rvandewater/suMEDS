@@ -163,14 +163,27 @@ suMEDS-extract spec=MC-MED output_dir=/data/mc_med_meds do_download=false input_
 ```
 
 The output's `metadata/dataset.json` then records the enrichment under
-`sumeds_enrichment`: the suMEDS version, the rules and their sha256, the pack
-release, whether Athena was used, the options, and the coverage before and
-after. A failed enrichment (for example on a server without internet access)
-does not fail the ETL: `codes.parquet` is left as it was, the failure is
-recorded, and `suMEDS-enrich /data/mc_med_meds` enriches it later with the
-recorded rules and options. See
+`sumeds_enrichment`: its `status` (`complete`, `partial` or `failed`), the
+suMEDS version, the rules and their sha256, the pack release, whether Athena
+was used, the options, the `sources` (`athena`, `rules`, `packs`) each with its
+own status (and error, if it failed), and the coverage before and after. A partial record adds
+the `retry` command that completes it, and the record that completes it keeps
+the partial runs in `history`. Recorded errors name no local paths: the cache,
+the dataset root, the Athena download and the home directory become
+placeholders such as `<CACHE_DIR>` and `<MEDS_ROOT>`.
+
+A failed enrichment (for example rules that cannot be read, or packs that
+cannot be downloaded and no Athena source) does not fail the ETL:
+`codes.parquet` is left as it was, the failure is recorded, and
+`suMEDS-enrich /data/mc_med_meds` enriches it later with the recorded rules
+and options. With an Athena source, such as an OMOP dataset's own vocabulary,
+packs that cannot be read (a compute node without internet access, an
+`--offline` run with an empty cache) leave a partial enrichment instead: the
+codes are enriched from Athena and the rules, and the same command adds the
+packs later. See
 [Registering rules in a package](docs/rules.md#registering-rules-in-a-package),
-[Enrich inside a MEDS-Extract ETL](docs/usage.md#enrich-inside-a-meds-extract-etl), and
+[Enrich inside a MEDS-Extract ETL](docs/usage.md#enrich-inside-a-meds-extract-etl),
+[Offline builds](docs/usage.md#offline-builds-and-completing-enrichment-later), and
 [Recorded in dataset.json](docs/enrichment.md#recorded-in-datasetjson).
 
 Codes are validated against ontology packs kept in a separately versioned

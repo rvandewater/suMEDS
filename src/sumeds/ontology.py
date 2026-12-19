@@ -595,6 +595,15 @@ def default_cache_dir() -> Path:
     return Path(base).expanduser() / "sumeds" / "ontologies"
 
 
+def source_cache_dir(source: str, cache_dir: str | Path | None = None) -> Path:
+    """Where the files of the pack ``source`` (see :func:`resolve_source`) are cached."""
+
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", source.split("://", 1)[-1])
+    return Path(cache_dir or default_cache_dir()).expanduser() / (
+        slug.strip("_")[:120] or "default"
+    )
+
+
 def resolve_source(source: str | None = None, ref: str = DEFAULT_REF) -> str:
     """Return the pack source: argument, ``SUMEDS_ONTOLOGY_SOURCE``, or GitHub.
 
@@ -684,10 +693,7 @@ class OntologyPacks:
         else:
             raise ValueError(f"unsupported ontology source: {self.source}")
         self.offline = offline
-        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", self.source.split("://", 1)[-1])
-        self.cache = Path(cache_dir or default_cache_dir()).expanduser() / (
-            slug.strip("_")[:120] or "default"
-        )
+        self.cache = source_cache_dir(self.source, cache_dir)
         self.stats: dict[str, dict[str, Any]] = {}
         self._index: dict[str, Any] | None = None
         self._manifests: dict[str, tuple[str, dict[str, Any]]] = {}
