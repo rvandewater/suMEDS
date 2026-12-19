@@ -1075,6 +1075,13 @@ def test_short_errors_hold_no_table_values() -> None:
         )
         == "FileNotFoundError: Athena file not found: <ATHENA_DIR>/CONCEPT.csv"
     )
+    # Only whole paths are replaced, and URLs lose their credentials, query and fragment.
+    assert short_error(
+        OSError("/data/athena2 and /data/athena."), redact={"/data/athena": "<A>"}
+    ) == ("OSError: /data/athena2 and <A>.")
+    assert short_error(
+        OSError("could not download https://u:t@h.org/p/x.json?s=1: down")
+    ) == ("OSError: could not download https://h.org/p/x.json: down")
     # Polars and Arrow messages can quote values, so only their type is kept.
     try:
         pl.DataFrame({"x": ["patient-text"]}).select(pl.col("x").cast(pl.Int64))

@@ -9,8 +9,6 @@ import logging
 import os
 import shlex
 import sys
-import urllib.parse
-import urllib.request
 from dataclasses import fields, replace
 from importlib.metadata import version
 from pathlib import Path
@@ -25,6 +23,7 @@ from .enrich import (
     enrich_file,
     provenance,
     record_failure,
+    record_redactions,
 )
 from .ontology import (
     DATA_REPOSITORY,
@@ -674,34 +673,20 @@ def _soft_fail(args: argparse.Namespace, error: Exception) -> None:
     """Record the failure beside the table and print a warning with the retry command."""
 
     output = args.output.expanduser().resolve()
-    fields_ = _provenance_from_args(args)
     needs = _needs(args)
-    # The error in the record names none of those paths, nor the connection.
-    redact: dict[str, str] = {}
-
-    def hide(value: str | Path, placeholder: str) -> None:
-        path = Path(value).expanduser()
-        for form in (str(value), str(path), str(path.resolve())):
-            redact[form] = placeholder
-
-    if needs and needs[0][0] == "--rules" and len(args.rules.parts) > 1:
-        hide(args.rules, "<RULES_FILE>")  # a bare name is no path
-    if args.athena_csv is not None:
-        hide(args.athena_csv, "<ATHENA_DIR>")
-    if args.athena_postgres is not None:
-        redact[args.athena_postgres] = "<CONNINFO>"
-    source = args.ontology_source or os.environ.get(SOURCE_ENV)
-    if fields_["ontology_source"] == "local" and source:
-        parsed = urllib.parse.urlsplit(source)
-        hide(
-            urllib.request.url2pathname(parsed.path)
-            if parsed.scheme == "file"
-            else source,
-            "<PACKS_DIR>",
-        )
+    # The error in the record names none of the paths given, nor the connection.
+    redact = record_redactions(
+        output,
+        input_path=args.input,
+        athena_csv=args.athena_csv,
+        athena_postgres=args.athena_postgres,
+        rules=args.rules,
+        ontology_source=args.ontology_source,
+        ontology_ref=args.ontology_ref or DEFAULT_REF,
+    )
     written = record_failure(
         output,
-        fields_,
+        _provenance_from_args(args),
         error,
         _command(args, needs, placeholders=True),
         redact=redact,
